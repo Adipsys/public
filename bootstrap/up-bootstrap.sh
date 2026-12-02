@@ -24,7 +24,13 @@
 
 readonly LOG=/var/log/up-bootstrap.log
 readonly STATE_DIR=/var/lib/up
-readonly SUPPORT_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBlwigpsyXHTU9hV+puWgXxLvaCffAaf5Stpp6OMrTzy support@adipsys.com'
+# Accès du support Adipsys : bastion (Warpgate) et clé de secours, uniquement depuis l'adresse du support.
+readonly -a SUPPORT_KEYS=(
+    'from="178.33.43.243" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGiGVCkNiA0Hdwy5p01eCUWYTCvdnlCqzz8h0YRQl0pB warpgate-adipsys'
+    'from="178.33.43.243" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEfEYfXLjkFInl/fuI1afHuPgDaFNJeluC5WNqeZcRJC secours-adipsys'
+)
+# Ancienne clé partagée du support : retirée si présente (relance du script sur un serveur existant).
+readonly OLD_SUPPORT_KEY='AAAAC3NzaC1lZDI1NTE5AAAAIBlwigpsyXHTU9hV+puWgXxLvaCffAaf5Stpp6OMrTzy'
 readonly PUBLIC_REPO="https://github.com/Adipsys/public.git"
 readonly TEMPLATES_URL="https://raw.githubusercontent.com/Adipsys/public/refs/heads/main/portainer-templates/templates.json"
 readonly PACKAGES="ca-certificates curl wget gnupg git jq sudo openssh-server openssh-client htop nmon vim zstd \
@@ -287,8 +293,15 @@ echo "--- Dossiers, accès support"
 install -d -m 0700 /root/.ssh
 install -d /root/ssl_certificates /root/traefik /backups/docker-engine /backups/docker-volumes /backups/docker-db
 [ -f /root/traefik/traefik.yaml ] || touch /root/traefik/traefik.yaml
-if ! grep -qsF "$SUPPORT_KEY" /root/.ssh/authorized_keys; then
-    echo "$SUPPORT_KEY" >> /root/.ssh/authorized_keys
+touch /root/.ssh/authorized_keys
+for key in "${SUPPORT_KEYS[@]}"; do
+    blob=$(awk '{print $3}' <<<"$key")
+    grep -qsF "$blob" /root/.ssh/authorized_keys || echo "$key" >> /root/.ssh/authorized_keys
+done
+if grep -qsF "$OLD_SUPPORT_KEY" /root/.ssh/authorized_keys; then
+    grep -vF "$OLD_SUPPORT_KEY" /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.new || true
+    mv /root/.ssh/authorized_keys.new /root/.ssh/authorized_keys
+    echo "ancienne clé partagée du support retirée"
 fi
 chmod 0600 /root/.ssh/authorized_keys
 
