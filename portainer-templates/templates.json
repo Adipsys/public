@@ -198,7 +198,7 @@
           "name": "PRODUCT_VERSION",
           "label": "Release",
           "description": "Product version. Change it in the stack to update.",
-          "default": "1.1.22"
+          "default": "2.0.0"
         },
         {
           "name": "OPERATOR",
