@@ -120,7 +120,14 @@ Conditions : Debian 13 (trixie) amd64, sans environnement graphique, sans Docker
    ```
 
 2. Derrière un proxy, ajoutez ses options (section [Réseau d'entreprise](#réseau-dentreprise--proxy-et-miroirs-internes)) ; si `curl` lui-même ne passe pas, ajoutez `-x http://proxy:3128` à la première commande.
-3. À la fin, le script démarre Portainer et le Swarm immédiatement, sans redémarrage. Lancez ensuite `up-setup`.
+3. Si le support Adipsys vous a fourni un **jeton d'enrôlement** (agent d'inventaire), placez-le seul dans un fichier et ajoutez `--enroll-token-file` ; supprimez le fichier ensuite. Sans jeton, `up-setup` le demandera.
+
+   ```bash
+   install -m 600 /dev/null /root/jeton && nano /root/jeton
+   sudo bash up-bootstrap.sh --enroll-token-file /root/jeton && rm -f /root/jeton
+   ```
+
+4. À la fin, le script démarre Portainer et le Swarm immédiatement, sans redémarrage. Lancez ensuite `up-setup`.
 
 Le script refuse un autre système que Debian 13 ; l'option `--force` passe outre, sans garantie. Il peut être relancé sans risque. Journal : `/var/log/up-bootstrap.log`.
 
@@ -145,6 +152,7 @@ sudo bash /usr/local/bin/public/bootstrap/up-bootstrap.sh \
 | `--no-proxy LISTE` | Destinations jointes sans proxy, séparées par des virgules. `localhost` et `127.0.0.1` sont toujours ajoutés. |
 | `--dockerhub-mirror URL` | Miroir interne de Docker Hub (Nexus, Harbor…). |
 | `--adipsys-registry CHEMIN` | Registre interne qui réplique `registry.adipsys.com` (ex. projet proxy-cache Harbor). |
+| `--enroll-token-file FICHIER` | Jeton d'enrôlement de l'agent d'inventaire, fourni par le support Adipsys. |
 
 Les réglages sont enregistrés dans `/etc/up/up.conf` et repris par l'assistant `up-setup` et par les mises à jour. Les produits déjà installés gardent leur ancien réglage : dans Portainer, modifiez les variables `HTTP_PROXY`, `HTTPS_PROXY` et `NO_PROXY` de leur stack, puis *Update the stack*.
 

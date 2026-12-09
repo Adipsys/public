@@ -59,6 +59,17 @@ Deux possibilités, qui aboutissent au même serveur :
   Il refuse un autre système que Debian 13 (option `--force`) et une installation Docker existante hors dépôt officiel.
   Il peut être relancé sans risque. Journal : `/var/log/up-bootstrap.log`.
 
+  **Agent d'inventaire** : l'ISO embarque le jeton d'enrôlement, pas ce script. Le fournir avec
+  `--enroll-token-file FICHIER` (fichier contenant seulement le jeton, à supprimer ensuite) ou la variable
+  `UP_ENROLL_TOKEN` : il est enregistré dans `/etc/up/registry.env` (root, 600) et `up-setup` installe l'agent sans le
+  redemander. Ne jamais le passer en argument ni l'écrire dans ce dépôt public. Sans jeton, le script le signale à la
+  fin, et `up-setup` le demande (« up-setup agent » pour l'installer plus tard).
+
+  ```bash
+  install -m 600 /dev/null /root/jeton && nano /root/jeton   # coller le jeton fourni par le support Adipsys
+  sudo bash up-bootstrap.sh --enroll-token-file /root/jeton && rm -f /root/jeton
+  ```
+
 ### Réseau sans accès direct à Internet (proxy, miroirs internes)
 
 La licence impose un accès au serveur de licences ; il peut passer par un **proxy**. Les téléchargements peuvent
@@ -77,6 +88,7 @@ sudo bash up-bootstrap.sh --proxy http://proxy.client.fr:3128 \
 | `--no-proxy LISTE` | Destinations jointes sans proxy (`localhost` et `127.0.0.1` toujours inclus ; les noms des services internes sont ajoutés aux stacks). |
 | `--dockerhub-mirror URL` | Miroir interne de Docker Hub (Portainer, Traefik…). |
 | `--adipsys-registry CHEMIN` | Registre interne qui réplique `registry.adipsys.com` (ex. projet proxy-cache Harbor) : utilisé par `up-setup` pour les images des produits. |
+| `--enroll-token-file FICHIER` | Jeton d'enrôlement de l'agent d'inventaire, lu dans ce fichier (ou variable `UP_ENROLL_TOKEN`) et enregistré dans `/etc/up/registry.env`. |
 
 Les réglages sont enregistrés dans `/etc/up/up.conf` (relancer `up-bootstrap.sh` pour les modifier) et repris par
 `up-firstboot`, `up-setup` et `up-update.sh`. Flux à autoriser sur le proxy : voir la documentation pare-feu
@@ -101,7 +113,7 @@ L'assistant (en mode texte, relançable à tout moment) :
    e-mail), les mots de passe sont générés, les **noms DNS sont vérifiés**, certificats Let's Encrypt en option ;
 6. installe l'**agent d'inventaire** (template `up-agent`) : il envoie toutes les heures la configuration technique du
    serveur à la console du support Adipsys (`up-console.adipsys.net`, HTTPS sortant). Jeton d'enrôlement embarqué
-   dans l'ISO (`/etc/up/registry.env`) ou demandé ; seul le nom du client (facultatif) est demandé ;
+   dans l'ISO ou fourni à `up-bootstrap.sh` (`/etc/up/registry.env`), sinon demandé ; seul le nom du client (facultatif) est demandé ;
 7. affiche et enregistre un **récapitulatif** : adresses, ports à ouvrir pour les produits installés, étapes restantes
    (licence, SMTP…).
 

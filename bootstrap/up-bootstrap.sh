@@ -15,8 +15,12 @@
 #   --no-proxy LISTE            destinations sans proxy, séparées par des virgules (localhost et 127.0.0.1 toujours ajoutés)
 #   --dockerhub-mirror URL      miroir interne de Docker Hub (ex. https://nexus.client.fr:8443)
 #   --adipsys-registry CHEMIN   registre interne qui réplique registry.adipsys.com (ex. harbor.client.fr/adipsys)
+#   --enroll-token-file FICHIER jeton d'enrôlement de l'agent d'inventaire (fourni par le support Adipsys), lu
+#                               dans ce fichier ; ou variable d'environnement UP_ENROLL_TOKEN. Jamais en argument :
+#                               il resterait dans l'historique du shell et dans la liste des processus.
 # Sans --proxy, le proxy saisi dans l'installateur Debian (configuration apt) est repris.
-# Réglages conservés dans /etc/up/up.conf (une relance sans option les garde).
+# Réglages conservés dans /etc/up/up.conf (une relance sans option les garde). Jeton d'enrôlement conservé dans
+# /etc/up/registry.env (root, 600), où up-setup le lit pour installer l'agent sans le redemander, comme avec l'ISO.
 #
 # Le script peut être relancé : les étapes déjà faites ne sont pas refaites.
 # Journal : /var/log/up-bootstrap.log. Arrêt à la première erreur, étape en échec dans
@@ -37,6 +41,7 @@ readonly PACKAGES="ca-certificates curl wget gnupg git jq sudo openssh-server op
 net-tools rsync bash-completion smbclient cifs-utils unattended-upgrades open-vm-tools qemu-guest-agent whiptail"
 
 FORCE=0
+OPT_ENROLL_TOKEN_FILE=""
 OPT_PROXY=""; OPT_NO_PROXY=""; OPT_DOCKERHUB_MIRROR=""; OPT_ADIPSYS_REGISTRY=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,7 +50,8 @@ while [ $# -gt 0 ]; do
         --no-proxy) OPT_NO_PROXY="${2:?liste manquante}"; shift ;;
         --dockerhub-mirror) OPT_DOCKERHUB_MIRROR="${2:?URL du miroir manquante}"; shift ;;
         --adipsys-registry) OPT_ADIPSYS_REGISTRY="${2:?registre manquant}"; shift ;;
-        -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --enroll-token-file) OPT_ENROLL_TOKEN_FILE="${2:?fichier du jeton manquant}"; shift ;;
+        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Option inconnue : $1"; exit 1 ;;
     esac
     shift
@@ -53,6 +59,20 @@ done
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "À lancer en root (sudo bash $0)."
+    exit 1
+fi
+
+# Jeton d'enrôlement de l'agent d'inventaire : lu ici (avant tout travail, pour échouer tôt), enregistré plus bas.
+# Il n'est jamais affiché ni écrit dans le journal.
+ENROLL_TOKEN="${UP_ENROLL_TOKEN:-}"
+unset UP_ENROLL_TOKEN
+if [ -n "$OPT_ENROLL_TOKEN_FILE" ]; then
+    [ -r "$OPT_ENROLL_TOKEN_FILE" ] || { echo "Fichier du jeton illisible : $OPT_ENROLL_TOKEN_FILE"; exit 1; }
+    ENROLL_TOKEN="$(tr -d '[:space:]' < "$OPT_ENROLL_TOKEN_FILE")"
+    [ -n "$ENROLL_TOKEN" ] || { echo "Fichier du jeton vide : $OPT_ENROLL_TOKEN_FILE"; exit 1; }
+fi
+if [ -n "$ENROLL_TOKEN" ] && ! [[ "$ENROLL_TOKEN" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    echo "Jeton d'enrôlement invalide (caractères inattendus) : vérifier le jeton fourni par le support Adipsys."
     exit 1
 fi
 
@@ -305,6 +325,21 @@ if grep -qsF "$OLD_SUPPORT_KEY" /root/.ssh/authorized_keys; then
 fi
 chmod 0600 /root/.ssh/authorized_keys
 
+# Jeton d'enrôlement de l'agent : dans /etc/up/registry.env (root, 600), comme le dépose l'ISO ; up-setup l'y lit.
+# Les autres lignes du fichier (identifiants du registre déposés par l'ISO) sont conservées.
+readonly REGISTRY_ENV=/etc/up/registry.env
+if [ -n "$ENROLL_TOKEN" ]; then
+    install -d -m 0755 /etc/up
+    (
+        umask 077
+        { grep -v '^UP_ENROLL_TOKEN=' "$REGISTRY_ENV" 2>/dev/null || true
+          printf "UP_ENROLL_TOKEN='%s'\n" "$ENROLL_TOKEN"; } > "$REGISTRY_ENV.new"
+    )
+    chmod 0600 "$REGISTRY_ENV.new"
+    mv "$REGISTRY_ENV.new" "$REGISTRY_ENV"
+    echo "jeton d'enrôlement de l'agent enregistré dans $REGISTRY_ENV"
+fi
+
 # ------------------------------------------------------------------ Mises à jour automatiques
 # Correctifs de sécurité Debian uniquement, sans redémarrage automatique.
 # Docker est exclu : sa mise à jour redémarre tous les conteneurs (opération à planifier).
@@ -452,6 +487,16 @@ if systemd_running; then
     echo "Serveur prêt. Lancer maintenant l'assistant d'installation des produits : up-setup"
 else
     echo "Swarm et Portainer seront créés au premier démarrage (service up-firstboot), puis lancer « up-setup »."
+fi
+
+# Rappel : sans jeton, up-setup ne peut pas installer l'agent d'inventaire sans le demander.
+if ! ( UP_ENROLL_TOKEN=""; . "$REGISTRY_ENV" 2>/dev/null; [ -n "$UP_ENROLL_TOKEN" ] ); then
+    echo
+    echo "ATTENTION : aucun jeton d'enrôlement pour l'agent d'inventaire."
+    echo "  up-setup le demandera : le saisir (fourni par le support Adipsys), sinon l'agent n'est pas installé"
+    echo "  et le serveur n'apparaît pas dans la console du support. Plus tard : « up-setup agent »."
+    echo "  Ou relancer ce script avec --enroll-token-file FICHIER."
+    echo
 fi
 
 touch "$STATE_DIR/bootstrap.done"
