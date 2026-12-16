@@ -42,15 +42,31 @@ else
     fi
 fi
 
-# Without -p, use the root password defined in the container itself (MYSQL_ROOT_PASSWORD).
+# Without -p, use the root password defined in the container itself
+# (MYSQL_ROOT_PASSWORD, or MARIADB_ROOT_PASSWORD on recent MariaDB images).
+# The dump tool is mariadb-dump when present (MariaDB 11+ no longer ships mysqldump).
+# --single-transaction: InnoDB snapshot, no table lock during the dump.
+DUMP_OPTS="--all-databases --single-transaction --routines --events"
 dump()
 {
     if [ -n "$PASSWORD" ]; then
-        docker exec "$1" /usr/bin/mysqldump -u root --password="$PASSWORD" --all-databases --single-transaction --routines --events
+        docker exec "$1" sh -c 'exec "$(command -v mariadb-dump || command -v mysqldump)" -u root --password="$0" '"$DUMP_OPTS" "$PASSWORD"
     else
-        docker exec "$1" sh -c 'exec /usr/bin/mysqldump -u root --password="$MYSQL_ROOT_PASSWORD" --all-databases --single-transaction --routines --events'
+        docker exec "$1" sh -c 'exec "$(command -v mariadb-dump || command -v mysqldump)" -u root --password="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" '"$DUMP_OPTS"
     fi
 }
+
+# Dump to FILE; on failure remove the (empty or partial) file, log it and remember the error.
+dump_to()
+{
+    dump "$1" | gzip -9 > "$2"
+    if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+        rm -f "$2"
+        echo "ERROR: dump of ${1:-$CONTAINERNAME (no running container)} failed on $DATE" | tee -a $LOG >&2
+        FAILED=1
+    fi
+}
+FAILED=0
 
 if [ -z $TARGETDIR ] ; then
         echo "Missing mandatory TARGETDIR parameter !"
@@ -83,7 +99,7 @@ backup_purge()
 
 backup_database()
 {
-    dump "$CONTAINERFULLNAME" | gzip -9 > $TARGETDIR/docker_database_$CONTAINERNAME-$DATE.sql.gz
+    dump_to "$CONTAINERFULLNAME" "$TARGETDIR/docker_database_$CONTAINERNAME-$DATE.sql.gz"
 }
 
 backup_all_databases()
@@ -91,7 +107,7 @@ backup_all_databases()
     for container in $(docker ps --format "{{.Names}}"|grep -e hm-db -e dnsp-db -e studio-db); do
         strip=$(echo $container|cut -d "." -f1)
         echo "Backuping $strip ..."
-        dump "$container" | gzip -9 > $TARGETDIR/docker_database_$strip-$DATE.sql.gz
+        dump_to "$container" "$TARGETDIR/docker_database_$strip-$DATE.sql.gz"
     done
 }
 
@@ -103,8 +119,11 @@ if [ $CONTAINERNAME == "all" ]; then
         backup_database
 fi
 
-if [ -n "$DAYSTOPURGE" ]; then
+# Never purge old dumps when tonight's dump failed.
+if [ -n "$DAYSTOPURGE" ] && [ "$FAILED" -eq 0 ]; then
 	echo "Cleaning Database Backup on $DATE" >> $LOG
 	echo "Cleaning Database Backup on $DATE"
 	backup_purge
 fi
+
+exit $FAILED
