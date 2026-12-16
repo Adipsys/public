@@ -56,9 +56,32 @@ dump()
     fi
 }
 
-# Dump to FILE; on failure remove the (empty or partial) file, log it and remember the error.
+# Disk guard: never fill the disk shared with the services.
+# A dump runs only if, once written, MINFREE percent (default 15) of the target filesystem stays free.
+# Expected size: the last dump of the same container, else half the database directory; plus 20 %.
+MINFREE=${MINFREE:-15}
+space_ok()
+{
+    local last need total avail
+    last=$(ls -t "$TARGETDIR"/docker_database_$2-*.sql.gz 2>/dev/null | head -1)
+    if [ -n "$last" ]; then
+        need=$(( $(stat -c %s "$last") / 1024 ))
+    else
+        need=$(( $(docker exec "$1" du -sk /var/lib/mysql 2>/dev/null | cut -f1) / 2 ))
+    fi
+    need=$(( ${need:-0} * 12 / 10 ))
+    read total avail <<< "$(df -Pk "$TARGETDIR" | awk 'NR==2 {print $2, $4}')"
+    if [ $(( avail - need )) -lt $(( total * MINFREE / 100 )) ]; then
+        echo "ERROR: not enough space in $TARGETDIR for $2 on $DATE (needs ~$(( need / 1024 )) MB, $(( avail / 1024 )) MB free, $MINFREE % kept free): dump skipped" | tee -a $LOG >&2
+        FAILED=1
+        return 1
+    fi
+}
+
+# Dump container $1 to file $2 (name $3); on failure remove the (empty or partial) file, log it and remember the error.
 dump_to()
 {
+    space_ok "$1" "$3" || return
     dump "$1" | gzip -9 > "$2"
     if [ "${PIPESTATUS[0]}" -ne 0 ]; then
         rm -f "$2"
@@ -99,7 +122,7 @@ backup_purge()
 
 backup_database()
 {
-    dump_to "$CONTAINERFULLNAME" "$TARGETDIR/docker_database_$CONTAINERNAME-$DATE.sql.gz"
+    dump_to "$CONTAINERFULLNAME" "$TARGETDIR/docker_database_$CONTAINERNAME-$DATE.sql.gz" "$CONTAINERNAME"
 }
 
 backup_all_databases()
@@ -107,9 +130,16 @@ backup_all_databases()
     for container in $(docker ps --format "{{.Names}}"|grep -e hm-db -e dnsp-db -e studio-db); do
         strip=$(echo $container|cut -d "." -f1)
         echo "Backuping $strip ..."
-        dump_to "$container" "$TARGETDIR/docker_database_$strip-$DATE.sql.gz"
+        dump_to "$container" "$TARGETDIR/docker_database_$strip-$DATE.sql.gz" "$strip"
     done
 }
+
+# Purge old dumps first, to free space before writing tonight's.
+if [ -n "$DAYSTOPURGE" ]; then
+	echo "Cleaning Database Backup on $DATE" >> $LOG
+	echo "Cleaning Database Backup on $DATE"
+	backup_purge
+fi
 
 if [ $CONTAINERNAME == "all" ]; then
         backup_all_databases
@@ -119,11 +149,5 @@ if [ $CONTAINERNAME == "all" ]; then
         backup_database
 fi
 
-# Never purge old dumps when tonight's dump failed.
-if [ -n "$DAYSTOPURGE" ] && [ "$FAILED" -eq 0 ]; then
-	echo "Cleaning Database Backup on $DATE" >> $LOG
-	echo "Cleaning Database Backup on $DATE"
-	backup_purge
-fi
 
 exit $FAILED
