@@ -15,7 +15,8 @@ networks:
 
 services:
   reverse-proxy:
-    image: traefik:${TRAEFIK_VERSION:-v3}
+    # Version exacte : un tag flottant (latest, v3) change d'image sans décision au premier retéléchargement.
+    image: traefik:${TRAEFIK_VERSION:-v3.8.0}
     command:
       # API et dashboard désactivés : ils ne servent qu'au debug et ne doivent jamais
       # être exposés en production.
