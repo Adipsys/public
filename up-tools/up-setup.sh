@@ -523,7 +523,15 @@ step_registry()
 
 # ---------------------------------------------------------------- Déploiement
 
-stack_exists() { api GET /stacks | jq -e --arg n "$1" '.[] | select(.Name == $n)' > /dev/null; }
+# Stack de ce nom sur ce serveur : un Portainer séparé gère souvent plusieurs environnements avec des stacks de même
+# nom (up-agent, traefik…) ; seules comptent celles du cluster Swarm local (ou sans cluster, stacks compose).
+stack_exists()
+{
+    local swarm
+    swarm="$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)"
+    api GET /stacks | jq -e --arg n "$1" --arg swarm "$swarm" \
+        '.[] | select(.Name == $n) | select($swarm == "" or (.SwarmId // "") == "" or .SwarmId == $swarm)' > /dev/null
+}
 
 # Remplace ${NOM} et ${NOM:-défaut} par les valeurs de la liste de variables JSON $2.
 resolve_vars()

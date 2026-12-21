@@ -118,10 +118,26 @@ api()
         "${PORTAINER_URL%/}/api${path}"
 }
 
+# Cluster Swarm de ce serveur (vide hors Swarm). Un Portainer séparé gère souvent plusieurs environnements, chacun avec
+# ses stacks up-agent, traefik… de même nom : seules les stacks de ce cluster (ou sans cluster, stacks compose) comptent.
+local_swarm_id()
+{
+    docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true
+}
+
+# Filtre jq : stacks de ce cluster ($swarm), ou toutes si le serveur n'est pas dans un Swarm.
+readonly LOCAL_STACKS='[.[] | select($swarm == "" or (.SwarmId // "") == "" or .SwarmId == $swarm)]'
+
 stack_json()
 {
-    api GET /stacks | jq -e --arg name "$STACK" '[.[] | select(.Name == $name)] | first // empty' \
-        || die "stack '$STACK' introuvable dans Portainer"
+    local swarm found count
+    swarm="$(local_swarm_id)"
+    found="$(api GET /stacks | jq -c --arg name "$STACK" --arg swarm "$swarm" "${LOCAL_STACKS} | map(select(.Name == \$name))")" \
+        || die "liste des stacks illisible (Portainer)"
+    count="$(jq 'length' <<< "$found")"
+    (( count > 0 )) || die "stack '$STACK' introuvable dans Portainer${swarm:+ pour ce cluster Swarm (${swarm})}"
+    (( count == 1 )) || die "${count} stacks '$STACK' pour ce serveur dans Portainer : impossible de choisir, rien n'est fait"
+    jq '.[0]' <<< "$found"
 }
 
 stack_env_value()
@@ -524,9 +540,16 @@ purge_old_backups()
 
 do_list()
 {
+    local swarm stacks others
     load_config
-    api GET /stacks | jq -r '.[] | [.Name, ((.Env // [])[] | select(.name == "PRODUCT_VERSION") | .value) // "-"] | @tsv' \
+    swarm="$(local_swarm_id)"
+    stacks="$(api GET /stacks)"
+    jq -r --arg swarm "$swarm" "${LOCAL_STACKS}"'[] | [.Name, ((.Env // [])[] | select(.name == "PRODUCT_VERSION") | .value) // "-"] | @tsv' <<< "$stacks" \
         | sort | awk -F'\t' '{ printf "%-30s %s\n", $1, $2 }'
+    others="$(jq --arg swarm "$swarm" "length - (${LOCAL_STACKS} | length)" <<< "$stacks")"
+    if (( others > 0 )); then
+        echo "(${others} stack(s) d'autres environnements de ce Portainer non listées)"
+    fi
 }
 
 do_update()
