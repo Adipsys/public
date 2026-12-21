@@ -141,6 +141,11 @@ enregistrée (`PORTAINER_URL`). Une clé existante qui fonctionne est conservée
 risque. Elle ne touche ni aux sauvegardes ni aux tâches planifiées. La console up-console (écran *Mises à jour*) indique,
 pour chaque plateforme, si `up-update` est présent et les commandes à lancer sinon.
 
+Le compte du registre déclaré dans Portainer (*Registries*, `registry.adipsys.com`) doit avoir accès à l'image de
+l'agent (projet `up-agent`). Sur les serveurs anciens, ce compte peut ne plus permettre de mettre à jour tous les
+produits : avant toute montée de version, demander à Adipsys un compte propre à la plateforme et le saisir dans
+*Registries*.
+
 Fichiers créés (root uniquement) : `/root/up-secrets.env` (mots de passe), `/root/.up-update.conf` (clé d'API Portainer),
 `/root/up-install-report.txt` (récapitulatif). Journal : `/var/log/up-setup.log`.
 

@@ -81,7 +81,7 @@ Si ces flux passent par un proxy ou des miroirs internes, voir la section [Rése
 ### À préparer
 
 - Le lien de téléchargement de l'ISO et son mot de passe, fournis par Adipsys (scénario A).
-- Les identifiants du registre Adipsys, fournis par Adipsys (scénario B ; l'ISO les contient déjà).
+- Les identifiants du registre Adipsys, propres à votre installation et fournis par Adipsys (scénario B ; l'ISO contient déjà les siens). Ne les communiquez pas : ils donnent accès aux images des produits au nom de votre installation.
 - Le nom de votre société, sans espace ni caractère spécial (ex. : `MaSociete`).
 - Votre domaine et les noms à créer (ex. pour Hotspot Manager : `wifi.domaine.fr`, `wifi-admin.domaine.fr`, `wifi-api.domaine.fr`).
 - L'adresse e-mail du support de votre société.
@@ -308,7 +308,7 @@ La plupart des échecs viennent d'un accès réseau bloqué : relancez `up-setup
 | Portainer ne répond pas sur le port 9443 après le premier démarrage | Pas d'accès à Docker Hub au premier démarrage ; le service réessaie toutes les 5 minutes | `systemctl status up-firstboot` et `journalctl -u up-firstboot` ; vérifier le proxy ou le miroir Docker Hub |
 | `up-setup` s'arrête : « impossible de créer le compte administrateur Portainer » | Outils pas à jour face à une version récente de Portainer (jeton de setup), ou serveur sans accès à GitHub | Relancer `up-setup` (il se met à jour) ; le détail est dans `/var/log/up-setup.log` |
 | `up-setup` signale un accès bloqué | Pare-feu ou proxy | Ouvrir les flux de la section [Prérequis](#prérequis), ou configurer le proxy (section [Réseau d'entreprise](#réseau-dentreprise--proxy-et-miroirs-internes)) |
-| Identifiants du registre refusés | Identifiants erronés ou registre injoignable | Vérifier les identifiants fournis par Adipsys et l'accès à `registry.adipsys.com` |
+| Identifiants du registre refusés | Identifiants erronés, expirés ou révoqués, ou registre injoignable | Vérifier les identifiants fournis par Adipsys et l'accès à `registry.adipsys.com` |
 | Un produit ne démarre pas | Image non téléchargée, ressources insuffisantes | Portainer → *Stacks* → le produit → état et logs des services |
 | Erreur « traefik_default … could not be found » | Traefik non installé | Installer le template Traefik, puis le produit |
 | Certificat Let's Encrypt non obtenu | Nom DNS absent ou port 80 fermé depuis Internet | Vérifier le DNS et l'ouverture du port 80, puis consulter les logs du service Traefik |

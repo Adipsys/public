@@ -85,7 +85,7 @@ If this traffic goes through a proxy or internal mirrors, see [Corporate network
 ### To prepare
 
 - The ISO download link and its password, provided by Adipsys (scenario A).
-- The Adipsys registry credentials, provided by Adipsys (scenario B; the ISO already contains them).
+- The Adipsys registry credentials, specific to your installation and provided by Adipsys (scenario B; the ISO already contains its own). Do not share them: they give access to the product images on behalf of your installation.
 - Your company name, without spaces or special characters (e.g. `MyCompany`).
 - Your domain and the names to create (e.g. for Hotspot Manager: `wifi.domain.com`, `wifi-admin.domain.com`, `wifi-api.domain.com`).
 - Your company's support e-mail address.
@@ -304,7 +304,7 @@ Most failures come from blocked network access: run `up-setup` again, its first 
 | Portainer does not answer on port 9443 after first boot | No access to Docker Hub at first boot; the service retries every 5 minutes | `systemctl status up-firstboot` and `journalctl -u up-firstboot`; check the proxy or Docker Hub mirror |
 | `up-setup` stops: « impossible de créer le compte administrateur Portainer » (cannot create the Portainer administrator account) | Tools not up to date for a recent Portainer version (setup token), or server without access to GitHub | Run `up-setup` again (it updates itself); details in `/var/log/up-setup.log` |
 | `up-setup` reports blocked access | Firewall or proxy | Open the traffic listed in [Requirements](#requirements), or configure the proxy (see [Corporate network](#corporate-network-proxy-and-internal-mirrors)) |
-| Registry credentials rejected | Wrong credentials or registry unreachable | Check the credentials provided by Adipsys and access to `registry.adipsys.com` |
+| Registry credentials rejected | Wrong, expired or revoked credentials, or registry unreachable | Check the credentials provided by Adipsys and access to `registry.adipsys.com` |
 | A product does not start | Image not downloaded, insufficient resources | Portainer → *Stacks* → the product → service state and logs |
 | Error « traefik_default … could not be found » | Traefik not installed | Install the Traefik template, then the product |
 | Let's Encrypt certificate not obtained | Missing DNS name or port 80 closed from the Internet | Check DNS and port 80, then read the Traefik service logs |

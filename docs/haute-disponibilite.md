@@ -81,7 +81,7 @@ Cette opération se fait avant toute installation de produit : un serveur qui qu
 
 Tout se fait dans le Portainer du serveur principal.
 
-1. **Registre Adipsys** : *Registries* → *Add registry* → *Custom registry*, adresse `registry.adipsys.com`, avec les identifiants fournis par Adipsys.
+1. **Registre Adipsys** : *Registries* → *Add registry* → *Custom registry*, adresse `registry.adipsys.com`, avec les identifiants fournis par Adipsys pour votre installation (ne les communiquez pas).
 2. **Certificat** : déposez le certificat et sa clé dans `/root/ssl_certificates/` et déclarez-les dans `/root/traefik/traefik.yaml` sur les 3 serveurs (Traefik tourne sur chacun). Le certificat de l'entreprise est conseillé en haute disponibilité.
 3. **Traefik** : *App Templates* → *Traefik* → *Deploy the stack*.
 4. **Hotspot Manager HA** : *App Templates* → *Hotspot Manager HA*. Remplissez le formulaire comme pour Hotspot Manager seul, plus 2 champs :
