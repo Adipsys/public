@@ -478,6 +478,9 @@ add_cron '5 0 * * * /usr/local/bin/public/up-tools/docker-volume-backup.sh -v "p
 add_cron '15 0 * * * /usr/local/bin/public/up-tools/docker-db-backup.sh -c all -t "/backups/docker-db/" -d 30'
 ln -sf /usr/local/bin/public/up-tools/up-setup.sh /usr/local/sbin/up-setup
 ln -sf /usr/local/bin/public/up-tools/up-update.sh /usr/local/sbin/up-update
+# Exécutant des actions signées de la console (compte du registre propre au serveur) : sans agent, il ne fait rien.
+ln -sf /usr/local/bin/public/up-tools/up-actions.sh /usr/local/sbin/up-actions
+add_cron '* * * * * /usr/local/sbin/up-actions >/dev/null 2>&1'
 
 # ------------------------------------------------------------------ Démarrage immédiat (hors ISO)
 if systemd_running; then

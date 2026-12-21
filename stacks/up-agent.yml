@@ -1,7 +1,8 @@
 # Agent d'inventaire Adipsys UP (up-agent) : un agent par nœud (mode global), qui envoie toutes les heures un rapport
 # technique (OS, ISO, Docker, Swarm, Portainer, produits et versions) à la console du support Adipsys.
-# Lecture seule : socket Docker et système de fichiers de l'hôte montés en lecture. Aucun port ouvert, aucune
-# commande reçue. Code et spécification : gitlab.adipsys.com/support/up-agent.
+# Lecture seule : socket Docker et système de fichiers de l'hôte montés en lecture. Aucun port ouvert. Les actions
+# signées de la console (ex. compte du registre) sont seulement déposées dans le volume de l'agent : c'est l'hôte
+# (up-tools/up-actions.sh) qui les vérifie et les exécute. Code et spécification : gitlab.adipsys.com/support/up-agent.
 version: '3.8'
 
 volumes:

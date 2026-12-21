@@ -4,8 +4,9 @@
 # À lancer en root sur un serveur préparé par l'ISO Adipsys ou par up-bootstrap.sh :
 #     up-setup
 #     up-setup agent      installe seulement l'agent d'inventaire (serveur déjà configuré)
-#     up-setup tools      mise en conformité d'un serveur installé avant l'ISO : liens up-update / up-setup et
-#                         clé d'API Portainer (/root/.up-update.conf), Portainer local ou séparé
+#     up-setup tools      mise en conformité d'un serveur installé avant l'ISO : liens up-update / up-setup /
+#                         up-actions, cron de up-actions et clé d'API Portainer (/root/.up-update.conf), Portainer
+#                         local ou séparé
 #
 # Étapes :
 #   0. nom de la machine : demandé s'il est générique (« unassigned », « debian »...), car il identifie le
@@ -994,7 +995,20 @@ tools_links()
 {
     ln -sf "${REPO_DIR}/up-tools/up-update.sh" /usr/local/sbin/up-update
     ln -sf "${REPO_DIR}/up-tools/up-setup.sh" /usr/local/sbin/up-setup
-    log "Liens up-update et up-setup créés vers ${REPO_DIR}"
+    ln -sf "${REPO_DIR}/up-tools/up-actions.sh" /usr/local/sbin/up-actions
+    log "Liens up-update, up-setup et up-actions créés vers ${REPO_DIR}"
+}
+
+# Exécutant des actions signées de la console (up-actions.sh), chaque minute, comme sur l'ISO.
+tools_actions_cron()
+{
+    local line='* * * * * /usr/local/sbin/up-actions >/dev/null 2>&1'
+    local current
+    current="$(crontab -l 2>/dev/null || true)"
+    if ! grep -qxF "$line" <<< "$current"; then
+        printf '%s\n%s\n' "$current" "$line" | sed '/./,$!d' | crontab -
+        log "Cron de up-actions ajouté"
+    fi
 }
 
 # Code HTTP de /api/users/me avec la clé $1 sur le Portainer $2 (000 : injoignable).
@@ -1050,7 +1064,8 @@ main_tools()
     self_update "$@"
     log "=== up-setup tools ($(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo '?'))"
     tools_links
-    report "Commandes installées : up-update et up-setup (dépôt ${REPO_DIR})."
+    tools_actions_cron
+    report "Commandes installées : up-update, up-setup et up-actions (dépôt ${REPO_DIR}) ; up-actions lancé chaque minute."
     tools_portainer
     API_KEY="${API_KEY:-${PORTAINER_API_KEY:-}}"
     stacks="$(api GET /stacks | jq -r '[.[].Name] | sort | join(", ")' || true)"
