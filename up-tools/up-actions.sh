@@ -17,7 +17,8 @@
 #                  jamais créée) par le compte propre à la plateforme. Le mot de passe arrive chiffré pour la clé
 #                  de cet hôte (/root/.up-actions/host.key) ; il n'est écrit ni sur disque ni dans un journal.
 #   update_stack   met à jour un produit avec up-update.sh (sauvegarde, mise à jour par Portainer, contrôles), en
-#                  arrière-plan, pas avant l'heure `not_before`. Refusée sur un cluster haute disponibilité (« ha »),
+#                  arrière-plan, pas avant l'heure `not_before`. Refusée sur un cluster haute disponibilité (« ha »)
+#                  sauf pour la stack de l'agent (images up-agent seules, 1.2.0),
 #                  si une mise à jour tourne déjà (« busy ») ou si la stack n'existe pas (« stack »). Résultat :
 #                  done, done avec motif log_errors (erreurs dans les logs), failed motif precheck (rien n'a été
 #                  modifié), update_failed (mise à jour engagée, non aboutie) ou interrupted (serveur redémarré).
@@ -31,7 +32,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.1.0"
+readonly VERSION="1.2.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -291,6 +292,16 @@ is_ha()
     return 1
 }
 
+# Vrai si toutes les images de la stack $1 sont up-agent : sa mise à jour ne coupe aucun service client et ne touche
+# à aucune base, elle est donc permise aussi sur un cluster à plusieurs nœuds ou en haute disponibilité (1.2.0).
+agent_stack()
+{
+    local images
+    images="$(docker service ls --filter "label=com.docker.stack.namespace=$1" --format '{{.Image}}' 2>/dev/null)" \
+        || return 1
+    [[ -n "$images" ]] && ! grep -qvE '/up-agent:[^/]+$' <<< "$images"
+}
+
 stack_exists()
 {
     [[ -n "$(docker service ls -q --filter "label=com.docker.stack.namespace=$1" 2>/dev/null)" ]]
@@ -333,7 +344,7 @@ do_update_stack()
     if ! stack_exists "$stack"; then
         write_result refused stack update_stack; return 0
     fi
-    if is_ha "$stack"; then
+    if ! agent_stack "$stack" && is_ha "$stack"; then
         write_result refused ha update_stack; return 0
     fi
     if [[ ! -x "$UP_UPDATE" && ! -f "$UP_UPDATE" ]]; then

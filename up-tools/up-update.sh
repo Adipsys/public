@@ -450,21 +450,32 @@ wait_for_stack()
 
 # ---------------------------------------------------------------- Sauvegarde / restauration
 
+# Vrai si le fichier de stack $1 ne déclare aucune base (ni service ni image de base) : stack up-agent, par exemple.
+# Sa mise à jour se passe alors de sauvegarde de base ; les volumes restent sauvegardés.
+stack_without_db()
+{
+    ! grep -qiE '^[[:space:]]*(image:.*(db|mysql|mariadb)|[-_[:alnum:]]*db[-_[:alnum:]]*:[[:space:]]*$)' <<< "$1"
+}
+
 backup()
 {
-    local dir="$1" db volume mountpoint
+    local dir="$1" without_db="${2:-0}" db volume mountpoint
 
     mkdir -p "$dir"
 
-    db="$(db_container)"
-    [[ -n "$db" ]] || die "aucun conteneur de base de la stack sur ce serveur (en HA, lancer sur le nœud principal)"
+    if (( without_db )); then
+        log "Pas de base dans la stack : sauvegarde de la base sans objet"
+    else
+        db="$(db_container)"
+        [[ -n "$db" ]] || die "aucun conteneur de base de la stack sur ce serveur (en HA, lancer sur le nœud principal)"
 
-    log "Sauvegarde de la base (${db}) ..."
-    docker exec "$db" sh -c 'exec mysqldump -u root --password="$MYSQL_ROOT_PASSWORD" --all-databases --single-transaction --routines --events' \
-        | gzip -6 > "${dir}/database.sql.gz"
-    gzip -t "${dir}/database.sql.gz"
-    [[ $(gzip -dc "${dir}/database.sql.gz" | head -c 4096 | wc -c) -gt 0 ]] || die "sauvegarde de la base vide"
-    log "Base sauvegardée : $(du -h "${dir}/database.sql.gz" | cut -f1)"
+        log "Sauvegarde de la base (${db}) ..."
+        docker exec "$db" sh -c 'exec mysqldump -u root --password="$MYSQL_ROOT_PASSWORD" --all-databases --single-transaction --routines --events' \
+            | gzip -6 > "${dir}/database.sql.gz"
+        gzip -t "${dir}/database.sql.gz"
+        [[ $(gzip -dc "${dir}/database.sql.gz" | head -c 4096 | wc -c) -gt 0 ]] || die "sauvegarde de la base vide"
+        log "Base sauvegardée : $(du -h "${dir}/database.sql.gz" | cut -f1)"
+    fi
 
     for volume in $(data_volumes); do
         mountpoint="$(docker volume inspect -f '{{.Mountpoint}}' "$volume")"
@@ -477,12 +488,16 @@ restore()
 {
     local dir="$1" db archive volume mountpoint
 
-    db="$(db_container)"
-    [[ -n "$db" ]] || die "aucun conteneur de base de la stack sur ce serveur"
+    if [[ -e "${dir}/database.sql.gz" ]]; then
+        db="$(db_container)"
+        [[ -n "$db" ]] || die "aucun conteneur de base de la stack sur ce serveur"
 
-    log "Restauration de la base dans ${db} ..."
-    gzip -dc "${dir}/database.sql.gz" \
-        | docker exec -i "$db" sh -c 'exec mysql -u root --password="$MYSQL_ROOT_PASSWORD"'
+        log "Restauration de la base dans ${db} ..."
+        gzip -dc "${dir}/database.sql.gz" \
+            | docker exec -i "$db" sh -c 'exec mysql -u root --password="$MYSQL_ROOT_PASSWORD"'
+    else
+        log "Pas de sauvegarde de base (stack sans base) : base non restaurée"
+    fi
 
     for archive in "$dir"/volume-*.tar.gz; do
         [[ -e "$archive" ]] || continue
@@ -557,7 +572,7 @@ do_update()
     confirm "Lancer la mise à jour ?" || die "annulé"
 
     dir="${BACKUP_ROOT}/${STACK}-${current}-$(date +%Y%m%d-%H%M%S)"
-    backup "$dir"
+    if stack_without_db "$file"; then backup "$dir" 1; else backup "$dir"; fi
     jq '{Id, Name, EndpointId, Env}' <<< "$stack" > "${dir}/stack.json"
     printf '%s\n' "$file" > "${dir}/stack-file.yml"
     printf 'STACK=%s\nFROM_VERSION=%s\nTO_VERSION=%s\nDATE=%s\n' \
