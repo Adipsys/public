@@ -12,10 +12,15 @@
 #   - expirée (« expired ») ou déjà traitée (« replay ») ;
 #   - d'un type qu'il ne connaît pas (« unknown »).
 #
-# Action connue :
+# Actions connues :
 #   set_registry   remplace le compte du registre Adipsys dans Portainer (entrée registry.adipsys.com existante,
 #                  jamais créée) par le compte propre à la plateforme. Le mot de passe arrive chiffré pour la clé
 #                  de cet hôte (/root/.up-actions/host.key) ; il n'est écrit ni sur disque ni dans un journal.
+#   update_stack   met à jour un produit avec up-update.sh (sauvegarde, mise à jour par Portainer, contrôles), en
+#                  arrière-plan, pas avant l'heure `not_before`. Refusée sur un cluster haute disponibilité (« ha »),
+#                  si une mise à jour tourne déjà (« busy ») ou si la stack n'existe pas (« stack »). Résultat :
+#                  done, done avec motif log_errors (erreurs dans les logs), failed motif precheck (rien n'a été
+#                  modifié), update_failed (mise à jour engagée, non aboutie) ou interrupted (serveur redémarré).
 #
 # Configuration : /root/.up-update.conf (clé d'API Portainer, comme up-update.sh).
 # Journal : /var/log/up-actions.log. Registre des actions traitées : /var/lib/up-actions/done (90 jours).
@@ -26,7 +31,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -42,6 +47,8 @@ readonly REGISTRY_HOST="registry.adipsys.com"
 readonly REGISTRY_URL="${UP_ACTIONS_REGISTRY_URL:-https://${REGISTRY_HOST}}"
 readonly UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 readonly MAX_ACTION_BYTES=65536
+readonly RUNNING_FILE="${STATE_DIR}/running.json"  # mise à jour en cours (update_stack)
+readonly UP_UPDATE="${UP_ACTIONS_UP_UPDATE:-${REPO_DIR}/up-tools/up-update.sh}"
 
 # Proxy éventuel du client (up-bootstrap.sh --proxy) : utilisé pour joindre le registre, jamais pour Portainer.
 UP_HTTP_PROXY=""; UP_NO_PROXY="localhost,127.0.0.1"
@@ -254,6 +261,114 @@ do_set_registry()
     write_result "done" "" set_registry
 }
 
+# ---------------------------------------------------------------- update_stack
+
+# Plateforme haute disponibilité (SPEC.md §12.2 du dépôt up-agent) : plusieurs nœuds, service hm-ha-master,
+# plusieurs services ou réplicas hm-ha-web / hm-ha-db, ou hm-web en HA=1 / HM_ROLE=replica. Dans le doute : HA.
+is_ha()
+{
+    local stack="$1" services nodes name image replicas desired env
+    nodes="$(docker node ls -q 2>/dev/null | wc -l)" || return 0
+    (( nodes == 1 )) || return 0
+    services="$(docker service ls --filter "label=com.docker.stack.namespace=${stack}" \
+        --format '{{.Name}}|{{.Image}}|{{.Replicas}}' 2>/dev/null)" || return 0
+    grep -q 'hm-ha-master' <<< "$services" && return 0
+    (( $(grep -c '/hm-ha-web:' <<< "$services" || true) <= 1 )) || return 0
+    (( $(grep -c '/hm-ha-db:' <<< "$services" || true) <= 1 )) || return 0
+    while IFS='|' read -r name image replicas; do
+        [[ -n "$name" ]] || continue
+        if [[ "$image" == */hm-ha-web:* || "$image" == */hm-ha-db:* ]]; then
+            desired="${replicas#*/}"; desired="${desired%% *}"
+            [[ "$desired" =~ ^[0-9]+$ ]] || return 0
+            (( desired <= 1 )) || return 0
+        fi
+        if [[ "$name" == *_hm-web ]]; then
+            env="$(docker service inspect --format '{{json .Spec.TaskTemplate.ContainerSpec.Env}}' "$name" 2>/dev/null)" \
+                || return 0
+            jq -e 'any(.[]?; . == "HA=1" or . == "HM_ROLE=replica")' <<< "$env" > /dev/null && return 0
+        fi
+    done <<< "$services"
+    return 1
+}
+
+stack_exists()
+{
+    [[ -n "$(docker service ls -q --filter "label=com.docker.stack.namespace=$1" 2>/dev/null)" ]]
+}
+
+# Mise à jour lancée précédemment et dont le processus a disparu (redémarrage du serveur...) : résultat « interrupted ».
+check_running()
+{
+    local pid id
+    [[ -f "$RUNNING_FILE" ]] || return 0
+    pid="$(jq -r '.pid // 0' "$RUNNING_FILE" 2>/dev/null || echo 0)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) && kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    id="$(jq -r '.id // empty' "$RUNNING_FILE" 2>/dev/null || true)"
+    rm -f "$RUNNING_FILE"
+    if [[ "$id" =~ $UUID_RE && ! -f "${VOLUME_DIR}/results/${id}.json" ]]; then
+        ACTION_ID="$id"
+        write_result failed interrupted update_stack
+        ACTION_ID=""
+    fi
+}
+
+# Retourne 1 si l'action doit rester en attente (heure de début pas encore atteinte) : le fichier est conservé.
+do_update_stack()
+{
+    local payload="$1" stack version not_before
+    stack="$(jq -r '.stack // empty' "$payload")"
+    version="$(jq -r '.version // empty' "$payload")"
+    if [[ ! "$stack" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$ || ! "$version" =~ ^[0-9][0-9A-Za-z.+-]{0,79}$ ]]; then
+        write_result refused fields update_stack; return 0
+    fi
+    not_before="$(date -u -d "$(jq -r '.not_before // empty' "$payload")" +%s 2>/dev/null || echo 0)"
+    if (( not_before > $(date -u +%s) )); then
+        return 1
+    fi
+    if [[ -f "$RUNNING_FILE" ]]; then
+        write_result refused busy update_stack; return 0
+    fi
+    if ! stack_exists "$stack"; then
+        write_result refused stack update_stack; return 0
+    fi
+    if is_ha "$stack"; then
+        write_result refused ha update_stack; return 0
+    fi
+    if [[ ! -x "$UP_UPDATE" && ! -f "$UP_UPDATE" ]]; then
+        write_result failed up_update update_stack; return 0
+    fi
+    # Registre « done » d'abord : l'action ne peut plus être rejouée, même si le serveur redémarre pendant la mise à jour.
+    printf '%s %s\n' "$ACTION_ID" "$(date -u +%s)" >> "$DONE_FILE"
+    # 9>&- : le processus détaché ne garde pas le verrou, les passages suivants continuent (signe de vie, autres actions).
+    setsid bash "$SELF" --run-update "$ACTION_ID" "$stack" "$version" < /dev/null > /dev/null 2>&1 9>&- &
+    jq -n --arg id "$ACTION_ID" --arg stack "$stack" --arg version "$version" --argjson pid "$!" \
+        --arg started_at "$(now_iso)" '{id: $id, stack: $stack, version: $version, pid: $pid, started_at: $started_at}' \
+        | write_atomic "$RUNNING_FILE" 600
+    log "update_stack : ${stack} → ${version}, up-update lancé (processus $!)"
+    return 0
+}
+
+# Processus détaché : lance up-update, puis écrit le résultat.
+run_update()
+{
+    local id="$1" stack="$2" version="$3" code=0 state reason
+    ACTION_ID="$id"
+    VOLUME_DIR="$(docker volume inspect --format '{{.Mountpoint}}' "$AGENT_VOLUME" 2>/dev/null || true)"
+    [[ -n "$VOLUME_DIR" ]] || exit 1
+    log "update_stack : up-update -s ${stack} -v ${version} -y"
+    UP_UPDATE_NO_SELF_UPDATE=1 bash "$UP_UPDATE" -s "$stack" -v "$version" -y > /dev/null 2>&1 || code=$?
+    case "$code" in
+        0) state="done"; reason="" ;;
+        3) state="done"; reason="log_errors" ;;
+        1) state="failed"; reason="precheck" ;;  # refus de up-update avant toute modification
+        *) state="failed"; reason="update_failed" ;;
+    esac
+    write_result "$state" "$reason" update_stack
+    rm -f "$RUNNING_FILE"
+}
+
 # ---------------------------------------------------------------- Traitement d'une action
 
 already_done() { [[ -s "$DONE_FILE" ]] && grep -q "^$1 " "$DONE_FILE"; }
@@ -301,6 +416,7 @@ process()
     fi
     case "$type" in
         set_registry) do_set_registry "$payload" ;;
+        update_stack) do_update_stack "$payload" || return 0 ;;  # pas encore l'heure : action conservée
         *) write_result refused unknown "$type" ;;
     esac
     rm -f "$file"
@@ -325,6 +441,8 @@ main()
 
     ensure_host_key
     write_executor
+    install -d -m 700 "${VOLUME_DIR}/results"
+    check_running
     WORK="$(mktemp -d)"
     shopt -s nullglob
     for file in "${VOLUME_DIR}"/actions/*.json; do
@@ -335,5 +453,9 @@ main()
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    main "$@"
+    if [[ "${1:-}" == "--run-update" ]]; then
+        run_update "$2" "$3" "$4"
+    else
+        main "$@"
+    fi
 fi
