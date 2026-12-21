@@ -23,8 +23,11 @@
 #                  sauf pour la stack de l'agent (images up-agent seules, 1.2.0). Sur un cluster à plusieurs nœuds
 #                  (1.4.0), permise seulement si toutes les tâches de la stack tournent sur ce nœud, et sur le nœud
 #                  nommé par la console (`node`) s'il l'est ; sinon « other_node » (up-update sauvegarde la base
-#                  par docker exec en local). Refusée aussi
-#                  si une mise à jour tourne déjà (« busy ») ou si la stack n'existe pas (« stack »). Résultat :
+#                  par docker exec en local). Refusée aussi si la stack n'existe pas (« stack »).
+#                  File d'attente (1.5.0) : si une mise à jour tourne déjà, l'action reste en place et démarre au
+#                  passage qui suit sa fin (avant 1.5.0 : refus « busy ») ; les actions sont prises dans l'ordre de
+#                  leur émission (issued_at). Après un échec (failed), celles qui attendaient déjà leur tour (émises
+#                  et dues avant l'échec) sont refusées (« halted ») : la file s'arrête, le support relance. Résultat :
 #                  done, done avec motif log_errors (erreurs dans les logs), failed motif precheck (rien n'a été
 #                  modifié), update_failed (mise à jour engagée, non aboutie) ou interrupted (serveur redémarré).
 #
@@ -37,7 +40,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.4.0"
+readonly VERSION="1.5.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -54,6 +57,7 @@ readonly REGISTRY_URL="${UP_ACTIONS_REGISTRY_URL:-https://${REGISTRY_HOST}}"
 readonly UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 readonly MAX_ACTION_BYTES=65536
 readonly RUNNING_FILE="${STATE_DIR}/running.json"  # mise à jour en cours (update_stack)
+readonly HALT_FILE="${STATE_DIR}/halted"  # dernier échec d'update_stack : « <epoch> <id> » (1.5.0)
 readonly UP_UPDATE="${UP_ACTIONS_UP_UPDATE:-${REPO_DIR}/up-tools/up-update.sh}"
 
 # Proxy éventuel du client (up-bootstrap.sh --proxy) : utilisé pour joindre le registre, jamais pour Portainer.
@@ -360,6 +364,7 @@ check_running()
     if [[ "$id" =~ $UUID_RE && ! -f "${VOLUME_DIR}/results/${id}.json" ]]; then
         ACTION_ID="$id"
         write_result failed interrupted update_stack
+        halt_queue "$id"
         ACTION_ID=""
     fi
 }
@@ -377,11 +382,15 @@ do_update_stack()
     if (( not_before > $(date -u +%s) )); then
         return 1
     fi
-    if [[ -f "$RUNNING_FILE" ]]; then
-        write_result refused busy update_stack; return 0
-    fi
     if ! stack_exists "$stack"; then
         write_result refused stack update_stack; return 0
+    fi
+    # File d'attente : émise avant le dernier échec, la suite est abandonnée (sauf la stack de l'agent).
+    if ! agent_stack "$stack" && issued_before_halt "$payload"; then
+        write_result refused halted update_stack; return 0
+    fi
+    if [[ -f "$RUNNING_FILE" ]]; then
+        return 1  # une mise à jour tourne : celle-ci attend son tour (expiration toujours vérifiée)
     fi
     if ! agent_stack "$stack" && is_ha "$stack"; then
         write_result refused ha update_stack; return 0
@@ -419,7 +428,30 @@ run_update()
         *) state="failed"; reason="update_failed" ;;
     esac
     write_result "$state" "$reason" update_stack
+    if [[ "$state" == "failed" ]]; then
+        halt_queue "$id"
+    fi
     rm -f "$RUNNING_FILE"
+}
+
+# Vrai si l'action $1 (charge) attendait déjà son tour au dernier échec d'update_stack sur ce serveur : émise avant
+# lui et dont l'heure de début était atteinte. Une action programmée pour plus tard ne fait pas partie de la file.
+issued_before_halt()
+{
+    local halted issued start
+    [[ -s "$HALT_FILE" ]] || return 1
+    read -r halted _ < "$HALT_FILE" || return 1
+    [[ "$halted" =~ ^[0-9]+$ ]] || return 1
+    issued="$(date -u -d "$(jq -r '.issued_at // empty' "$1")" +%s 2>/dev/null || echo 0)"
+    start="$(date -u -d "$(jq -r '.not_before // empty' "$1")" +%s 2>/dev/null || echo 0)"
+    (( issued <= halted && start <= halted ))
+}
+
+# Échec d'update_stack ($1 identifiant) : arrête la file des actions émises avant maintenant.
+halt_queue()
+{
+    printf '%s %s\n' "$(date -u +%s)" "$1" | write_atomic "$HALT_FILE" 600
+    log "update_stack en échec : file arrêtée (actions émises avant maintenant refusées)"
 }
 
 # ---------------------------------------------------------------- Traitement d'une action
@@ -475,6 +507,19 @@ process()
     rm -f "$file"
 }
 
+# Fichiers d'action dans l'ordre de leur émission (issued_at de la charge, lue sans vérification : elle ne sert qu'à
+# l'ordre, chaque action est vérifiée ensuite) ; une charge illisible passe en premier et sera refusée (1.5.0).
+ordered_actions()
+{
+    local file issued
+    for file in "${VOLUME_DIR}"/actions/*.json; do
+        issued="$(jq -r '.payload // empty' "$file" 2>/dev/null | base64 -d 2>/dev/null \
+            | jq -r '.issued_at // empty' 2>/dev/null || true)"
+        [[ "$issued" =~ ^[0-9TZ:.+-]+$ ]] || issued=""
+        printf '%s\t%s\n' "${issued:-0}" "$file"
+    done | LC_ALL=C sort -t $'\t' -k1,1 -k2,2 | cut -f2-
+}
+
 # ---------------------------------------------------------------- Main
 
 main()
@@ -498,10 +543,11 @@ main()
     check_running
     WORK="$(mktemp -d)"
     shopt -s nullglob
-    for file in "${VOLUME_DIR}"/actions/*.json; do
+    while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
         process "$file"
         ACTION_ID=""
-    done
+    done < <(ordered_actions)
     purge
 }
 
