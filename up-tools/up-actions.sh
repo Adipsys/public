@@ -16,6 +16,8 @@
 #   set_registry   remplace le compte du registre Adipsys dans Portainer (entrée registry.adipsys.com existante,
 #                  jamais créée) par le compte propre à la plateforme. Le mot de passe arrive chiffré pour la clé
 #                  de cet hôte (/root/.up-actions/host.key) ; il n'est écrit ni sur disque ni dans un journal.
+#                  Refusée si le Portainer gère plusieurs environnements (« shared_portainer », 1.3.0) : son entrée
+#                  du registre est commune à toutes les plateformes qu'il gère.
 #   update_stack   met à jour un produit avec up-update.sh (sauvegarde, mise à jour par Portainer, contrôles), en
 #                  arrière-plan, pas avant l'heure `not_before`. Refusée sur un cluster haute disponibilité (« ha »)
 #                  sauf pour la stack de l'agent (images up-agent seules, 1.2.0),
@@ -32,7 +34,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.3.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -203,7 +205,7 @@ registry_status()
 
 do_set_registry()
 {
-    local payload="$1" username password_enc expected registries matches count entry entry_id check
+    local payload="$1" username password_enc expected environments registries matches count entry entry_id check
     username="$(jq -r '.username // empty' "$payload")"
     password_enc="$(jq -r '.password_enc // empty' "$payload")"
     expected="$(jq -r '.host_key_sha256 // empty' "$payload")"
@@ -226,6 +228,17 @@ do_set_registry()
     if ! load_portainer; then
         unset REGISTRY_PASSWORD
         write_result failed portainer_conf set_registry; return
+    fi
+    # L'entrée du registre d'un Portainer est commune à tous ses environnements : un Portainer qui en gère plusieurs
+    # (Portainer séparé de la prod, d'Interway…) changerait le compte d'autres plateformes. Refus, sans rien modifier.
+    if ! environments="$(portainer GET /endpoints | jq 'length')"; then
+        unset REGISTRY_PASSWORD
+        write_result failed portainer set_registry; return
+    fi
+    if (( environments != 1 )); then
+        unset REGISTRY_PASSWORD
+        log "set_registry refusé : ce Portainer gère ${environments} environnements (entrée du registre partagée)"
+        write_result refused shared_portainer set_registry; return
     fi
     if ! registries="$(portainer GET /registries)"; then
         unset REGISTRY_PASSWORD

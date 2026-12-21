@@ -1076,8 +1076,9 @@ main_tools()
     report "Commandes installées : up-update, up-setup et up-actions (dépôt ${REPO_DIR}) ; up-actions lancé chaque minute."
     tools_portainer
     API_KEY="${API_KEY:-${PORTAINER_API_KEY:-}}"
-    stacks="$(api GET /stacks | jq -r '[.[].Name] | sort | join(", ")' || true)"
-    report "Stacks vues par Portainer : ${stacks:-aucune}."
+    stacks="$(api GET /stacks | jq -r --arg swarm "$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)" \
+        '[.[] | select($swarm == "" or (.SwarmId // "") == "" or .SwarmId == $swarm) | .Name] | sort | join(", ")' || true)"
+    report "Stacks de ce serveur dans Portainer : ${stacks:-aucune}."
     report "Montée de version : up-update -l, puis up-update -s <stack> -v <version>."
     clear 2>/dev/null || true
     printf '%s\n' ${REPORT_LINES[@]+"${REPORT_LINES[@]}"}
