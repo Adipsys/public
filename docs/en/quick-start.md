@@ -19,7 +19,7 @@ For other cases (Debian already installed, corporate proxy), follow the [full in
 
 - **A virtual machine**: 4 vCPU, 4 GB of RAM (8 GB for DNS Protect, 16 GB and 8 vCPU for several products on the same server), 100 GB SSD disk.
 - **A fixed IP address** for the server, and Internet access over HTTPS (port 443).
-- **The DNS names** of the products, for example `wifi.domain.com`, pointing to the server's public IP.
+- **The DNS names** of the products, pointing to the server's public IP. Hotspot Manager uses three names built from a short name and your domain: for `wifi` and `domain.com`, `wifi.domain.com`, `wifi-admin.domain.com` and `wifi-api.domain.com`.
 - **Your company's HTTPS certificate**, or nothing if you use Let's Encrypt (free, automatic certificate).
 - **Provided by Adipsys**: the ISO download link and password, and your licence key.
 
@@ -42,7 +42,7 @@ The wizard's screens are in French. It checks the server, configures Portainer, 
 
 - a **machine name**, if the one given at installation is generic ("unassigned", "debian"…);
 - the **products** to install (Hotspot Manager, DNS Protect, Studio);
-- their **DNS names**;
+- their **DNS names**. For Hotspot Manager, enter the short name first (`wifi`, field `HM_SERVER_NAME`), then the domain at the next question (`domain.com`, field `HM_URL_SUFFIX`);
 - the **certificate**: Let's Encrypt (automatic) or your company's.
 
 It installs everything and ends with a summary: administration addresses and ports to open. This summary is kept in `/root/up-install-report.txt`, and the generated passwords in `/root/up-secrets.env`.

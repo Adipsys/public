@@ -145,7 +145,7 @@ field_label()
 {
     case "$1" in
         OPERATOR)               echo "Nom de votre société (sans espace ni caractère spécial, ex. : MaSociete)" ;;
-        HM_SERVER_NAME)         echo "Nom du serveur Hotspot Manager (ex. : wifi → wifi.domaine.fr, wifi-admin.domaine.fr, wifi-api.domaine.fr)" ;;
+        HM_SERVER_NAME)         echo "Nom court du serveur Hotspot Manager, sans le domaine (demandé à la question suivante).\nEx. : wifi → wifi.domaine.fr, wifi-admin.domaine.fr, wifi-api.domaine.fr\n(Short server name, without the domain, e.g. wifi)" ;;
         HM_URL_SUFFIX)          echo "Votre domaine (ex. : domaine.fr)" ;;
         SERVER_NAME)            echo "Adresse de l'interface DNS Protect (ex. : dnsprotect.domaine.fr)" ;;
         STUDIO_NAME)            echo "Adresse de l'interface STUDIO (ex. : studio.domaine.fr)" ;;
@@ -165,6 +165,19 @@ valid_value()
         *_EMAIL)        [[ "$2" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] ;;
         *_PORT)         [[ "$2" =~ ^[0-9]+$ ]] && (( $2 > 0 && $2 < 65536 )) ;;
         *)              [[ -n "$2" ]] ;;
+    esac
+}
+
+# Format attendu, affiché quand une valeur est refusée.
+value_hint()
+{
+    case "$1" in
+        OPERATOR)       echo "Lettres, chiffres, - et _ seulement (ex. : MaSociete)." ;;
+        HM_SERVER_NAME) echo "Nom court en minuscules, sans point (ex. : wifi) ; le domaine est demandé ensuite." ;;
+        HM_URL_SUFFIX|SERVER_NAME|STUDIO_NAME) echo "Nom de domaine en minuscules (ex. : domaine.fr)." ;;
+        *_EMAIL)        echo "Adresse e-mail (ex. : support@domaine.fr)." ;;
+        *_PORT)         echo "Numéro de port entre 1 et 65535." ;;
+        *)              echo "Valeur obligatoire." ;;
     esac
 }
 
@@ -682,7 +695,7 @@ check_dns()
 
 configure_product()
 {
-    local name="$1" tpl="$2" env_json="[]" field label default preset value advanced=1 secrets=""
+    local name="$1" tpl="$2" env_json="[]" field label default preset value advanced=1 secrets="" suffix_guess=""
 
     ask_yesno "Garder les réglages par défaut (version, ports, fuseau horaire) ?\n\n« Non » pour les modifier." 10 && advanced=0
 
@@ -699,10 +712,17 @@ configure_product()
         elif [[ -n "$default" && "$advanced" -eq 0 && ! " HM_SERVER_NAME OPERATOR_SUPPORT_EMAIL " =~ " ${field} " ]]; then
             value="$default"
         else
+            [[ "$field" == "HM_URL_SUFFIX" && -n "$suffix_guess" ]] && default="$suffix_guess"
             while true; do
                 value="$(ask_or_quit ask_input "$(field_label "$field" "$label")" "$default")"
+                [[ " HM_SERVER_NAME HM_URL_SUFFIX SERVER_NAME STUDIO_NAME " =~ " ${field} " ]] && value="$(tr "[:upper:]" "[:lower:]" <<< "$value")"
+                # Nom complet saisi (wifi.domaine.fr) : garder le nom court, proposer le domaine ensuite.
+                if [[ "$field" == "HM_SERVER_NAME" && "$value" == *.* ]]; then
+                    suffix_guess="${value#*.}"
+                    value="${value%%.*}"
+                fi
                 valid_value "$field" "$value" && break
-                msg "Valeur invalide pour ${field} : « ${value} »" 8
+                msg "Valeur invalide pour ${field} : « ${value} »\n\n$(value_hint "$field")" 10
             done
         fi
         env_json="$(jq --arg n "$field" --arg v "$value" '. + [{name: $n, value: $v}]' <<< "$env_json")"
