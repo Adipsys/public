@@ -84,7 +84,7 @@ If this traffic goes through a proxy or internal mirrors, see [Corporate network
 
 ### To prepare
 
-- The ISO download link and its password, provided by Adipsys (scenario A).
+- The ISO download link and its password, provided by Adipsys (scenario A). The ISO is downloaded right before each installation, never reused from a previous one.
 - The Adipsys registry credentials, specific to your installation and provided by Adipsys (scenario B; the ISO already contains its own). Do not share them: they give access to the product images on behalf of your installation.
 - Your company name, without spaces or special characters (e.g. `MyCompany`).
 - Your domain and the names to create (e.g. for Hotspot Manager: `wifi.domain.com`, `wifi-admin.domain.com`, `wifi-api.domain.com`).
@@ -96,7 +96,7 @@ If this traffic goes through a proxy or internal mirrors, see [Corporate network
 
 The ISO installs Debian 13, then prepares the server automatically (Docker, Swarm, Portainer, backups). Allow 15 to 30 minutes.
 
-1. Download `Adipsys_UP_trixie.iso` with the link and password provided by Adipsys. The file `Adipsys_UP_trixie.iso.sha256` lets you check the download:
+1. Download `Adipsys_UP_trixie.iso` with the link and password provided by Adipsys. Do it **right before each installation**: never reuse an ISO downloaded for a previous installation, as each ISO contains its own access credentials and the current versions, which may have been withdrawn or replaced since. The file `Adipsys_UP_trixie.iso.sha256` lets you check the download:
 
    ```bash
    sha256sum -c Adipsys_UP_trixie.iso.sha256

@@ -33,7 +33,7 @@ Radius, le portail et la base tournent sur les 3 serveurs. L'administration et l
 
 Il faut 3 serveurs UP identiques, sur le même réseau local, qui se joignent librement entre eux.
 
-- 3 serveurs installés avec le guide d'installation (ISO ou Debian existante), **sans lancer `up-setup`** : la haute disponibilité s'installe depuis Portainer.
+- 3 serveurs installés avec le guide d'installation (ISO ou Debian existante), **sans lancer `up-setup`** : la haute disponibilité s'installe depuis Portainer. Avec l'ISO, la télécharger juste avant l'installation et utiliser la même pour les 3 serveurs ; ne pas reprendre une ISO téléchargée pour une installation précédente.
 - Chaque serveur dimensionné comme un serveur Hotspot Manager seul (au moins 4 vCPU, 4 Go de RAM, 100 Go SSD).
 - Des noms de serveur différents (ex. : `up-hm1`, `up-hm2`, `up-hm3`) et des IP fixes.
 - Pour une vraie tolérance aux pannes, des serveurs sur des hôtes physiques différents de l'hyperviseur.

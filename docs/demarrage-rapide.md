@@ -26,6 +26,7 @@ Dans les autres cas (Debian déjà installée, proxy d'entreprise), suivez le [g
 ## Étape 1 — Installer le serveur
 
 1. Téléchargez `Adipsys_UP_trixie.iso` et démarrez la machine virtuelle dessus.
+   **Téléchargez l'ISO juste avant chaque installation**, avec le lien fourni par Adipsys. Ne réutilisez jamais une ISO téléchargée pour une installation précédente : chaque ISO contient des accès propres et les versions du moment, qui peuvent avoir été retirés ou remplacés depuis.
 2. Choisissez **Install** et répondez aux questions : langue, clavier, réseau (IP fixe), nom du serveur, mot de passe root. Pour le partitionnement, gardez le choix proposé (disque entier).
 3. Laissez l'installation se terminer : le serveur redémarre seul. Comptez 10 à 15 minutes.
 4. Au premier démarrage, le serveur prépare Docker et Portainer en tâche de fond. Attendez deux ou trois minutes avant l'étape suivante.
