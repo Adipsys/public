@@ -19,8 +19,11 @@
 #                  Refusée si le Portainer gère plusieurs environnements (« shared_portainer », 1.3.0) : son entrée
 #                  du registre est commune à toutes les plateformes qu'il gère.
 #   update_stack   met à jour un produit avec up-update.sh (sauvegarde, mise à jour par Portainer, contrôles), en
-#                  arrière-plan, pas avant l'heure `not_before`. Refusée sur un cluster haute disponibilité (« ha »)
-#                  sauf pour la stack de l'agent (images up-agent seules, 1.2.0),
+#                  arrière-plan, pas avant l'heure `not_before`. Refusée sur une stack haute disponibilité (« ha »)
+#                  sauf pour la stack de l'agent (images up-agent seules, 1.2.0). Sur un cluster à plusieurs nœuds
+#                  (1.4.0), permise seulement si toutes les tâches de la stack tournent sur ce nœud, et sur le nœud
+#                  nommé par la console (`node`) s'il l'est ; sinon « other_node » (up-update sauvegarde la base
+#                  par docker exec en local). Refusée aussi
 #                  si une mise à jour tourne déjà (« busy ») ou si la stack n'existe pas (« stack »). Résultat :
 #                  done, done avec motif log_errors (erreurs dans les logs), failed motif precheck (rien n'a été
 #                  modifié), update_failed (mise à jour engagée, non aboutie) ou interrupted (serveur redémarré).
@@ -34,7 +37,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.3.0"
+readonly VERSION="1.4.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -277,13 +280,13 @@ do_set_registry()
 
 # ---------------------------------------------------------------- update_stack
 
-# Plateforme haute disponibilité (SPEC.md §12.2 du dépôt up-agent) : plusieurs nœuds, service hm-ha-master,
-# plusieurs services ou réplicas hm-ha-web / hm-ha-db, ou hm-web en HA=1 / HM_ROLE=replica. Dans le doute : HA.
+# Stack haute disponibilité (SPEC.md §12.2 du dépôt up-agent) : service hm-ha-master, plusieurs services ou réplicas
+# hm-ha-web / hm-ha-db, ou hm-web en HA=1 / HM_ROLE=replica. Dans le doute : HA. Le nombre de nœuds du cluster n'en
+# fait plus partie (1.4.0) : voir stack_on_this_node.
 is_ha()
 {
-    local stack="$1" services nodes name image replicas desired env
-    nodes="$(docker node ls -q 2>/dev/null | wc -l)" || return 0
-    (( nodes == 1 )) || return 0
+    local stack="$1" services name image replicas desired env
+    docker node ls -q > /dev/null 2>&1 || return 0
     services="$(docker service ls --filter "label=com.docker.stack.namespace=${stack}" \
         --format '{{.Name}}|{{.Image}}|{{.Replicas}}' 2>/dev/null)" || return 0
     grep -q 'hm-ha-master' <<< "$services" && return 0
@@ -303,6 +306,29 @@ is_ha()
         fi
     done <<< "$services"
     return 1
+}
+
+# Vrai si le cluster Swarm a plus d'un nœud (dans le doute : oui).
+multi_node()
+{
+    local nodes
+    nodes="$(docker node ls -q 2>/dev/null | wc -l)" || return 0
+    (( nodes != 1 ))
+}
+
+# Vrai si toutes les tâches en cours de la stack $1 tournent sur ce nœud, aucun service n'est global et, si la console
+# a nommé un nœud ($2), c'est celui-ci (1.4.0). Dans le doute : faux.
+stack_on_this_node()
+{
+    local stack="$1" wanted="$2" self placed
+    self="$(docker node inspect self --format '{{.Description.Hostname}}' 2>/dev/null)" || return 1
+    [[ -n "$self" ]] || return 1
+    [[ -z "$wanted" || "$wanted" == "$self" ]] || return 1
+    docker service ls --filter "label=com.docker.stack.namespace=${stack}" --format '{{.Mode}}' 2>/dev/null \
+        | grep -qx global && return 1
+    placed="$(docker stack ps "$stack" --filter desired-state=running --format '{{.Node}}' 2>/dev/null | sort -u)" \
+        || return 1
+    [[ "$placed" == "$self" ]]
 }
 
 # Vrai si toutes les images de la stack $1 sont up-agent : sa mise à jour ne coupe aucun service client et ne touche
@@ -359,6 +385,9 @@ do_update_stack()
     fi
     if ! agent_stack "$stack" && is_ha "$stack"; then
         write_result refused ha update_stack; return 0
+    fi
+    if ! agent_stack "$stack" && multi_node && ! stack_on_this_node "$stack" "$(jq -r '.node // empty' "$payload")"; then
+        write_result refused other_node update_stack; return 0
     fi
     if [[ ! -x "$UP_UPDATE" && ! -f "$UP_UPDATE" ]]; then
         write_result failed up_update update_stack; return 0
