@@ -461,15 +461,31 @@ step_portainer()
     log "Clé d'API Portainer créée"
 }
 
+# Environnement Portainer du cluster Swarm de ce serveur. Un Portainer séparé ou partagé en gère plusieurs : le premier
+# de la liste peut être un autre cluster, ou le Portainer lui-même (hors Swarm, l'API répond alors 503).
 load_environment()
 {
-    ENDPOINT_ID="$(api GET /endpoints | jq -r '[.[] | select(.Type == 1 or .Type == 2)] | first | .Id // empty')"
-    if [[ -z "$ENDPOINT_ID" ]]; then
+    local endpoints id found
+    SWARM_ID="$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)"
+    [[ -n "$SWARM_ID" ]] || abort "Docker Swarm n'est pas initialisé (voir « systemctl status up-firstboot »)"
+
+    endpoints="$(api GET /endpoints)"
+    if [[ "$PORTAINER_URL" == "$LOCAL_PORTAINER_URL" ]] \
+            && ! jq -e 'any(.[]; .Type == 1 or .Type == 2)' <<< "$endpoints" > /dev/null; then
         # Environnement Docker local pas encore créé (première connexion à Portainer).
-        ENDPOINT_ID="$(api POST /endpoints --form Name=local --form EndpointCreationType=1 | jq -r '.Id')"
+        api POST /endpoints --form Name=local --form EndpointCreationType=1 > /dev/null
+        endpoints="$(api GET /endpoints)"
     fi
-    SWARM_ID="$(api GET "/endpoints/${ENDPOINT_ID}/docker/swarm" | jq -r '.ID')"
-    [[ -n "$SWARM_ID" && "$SWARM_ID" != "null" ]] || abort "Docker Swarm n'est pas initialisé (voir « systemctl status up-firstboot »)"
+
+    ENDPOINT_ID=""
+    for id in $(jq -r '.[] | select(.Type == 1 or .Type == 2) | .Id' <<< "$endpoints"); do
+        found="$(api GET "/endpoints/${id}/docker/swarm" --max-time 10 2>/dev/null | jq -r '.ID // empty' 2>/dev/null || true)"
+        if [[ "$found" == "$SWARM_ID" ]]; then
+            ENDPOINT_ID="$id"
+            break
+        fi
+    done
+    [[ -n "$ENDPOINT_ID" ]] || abort "aucun environnement de ${PORTAINER_URL} ne correspond au cluster Swarm de ce serveur (${SWARM_ID}) : l'ajouter dans Portainer (Environments), puis relancer"
     log "Environnement Portainer ${ENDPOINT_ID}, Swarm ${SWARM_ID}"
 }
 
