@@ -41,6 +41,10 @@
 # Redémarrage du serveur (1.8.0, action signée `reboot`) : seulement un serveur seul (un nœud Swarm) dont Debian demande
 # le redémarrage, après contrôles (do_reboot) ; le résultat n'est écrit qu'une fois le serveur et ses services revenus.
 #
+# Mises à jour Debian (1.9.0) : une fois par heure, liste des paquets en attente et état des mises à jour automatiques,
+# déposés dans le volume de l'agent (updates.json). Lecture seule : apt n'est appelé qu'en simulation, rien n'est
+# téléchargé ni installé ; les listes de paquets sont celles qu'apt-daily a rafraîchies.
+#
 # Configuration : /root/.up-update.conf (clé d'API Portainer, comme up-update.sh).
 # Journal : /var/log/up-actions.log. Registre des actions traitées : /var/lib/up-actions/done (90 jours).
 # Les outils se mettent à jour depuis GitHub au plus une fois par heure ; UP_ACTIONS_NO_SELF_UPDATE=1 désactive.
@@ -50,7 +54,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.8.0"
+readonly VERSION="1.9.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -69,6 +73,8 @@ readonly MAX_ACTION_BYTES=65536
 readonly RUNNING_FILE="${STATE_DIR}/running.json"  # mise à jour en cours (update_stack)
 readonly HALT_FILE="${STATE_DIR}/halted"  # dernier échec d'update_stack : « <epoch> <id> » (1.5.0)
 readonly STACKS_STAMP="${STATE_DIR}/last-stacks"  # dernière copie des fichiers de stack (1.7.0)
+readonly UPDATES_STAMP="${STATE_DIR}/last-updates"  # dernier relevé des mises à jour Debian (1.9.0)
+readonly SINCE_FILE="${STATE_DIR}/security-since.json"  # correctifs de sécurité en attente : date du premier constat
 readonly REBOOT_FILE="${STATE_DIR}/reboot.json"  # redémarrage demandé, retour pas encore constaté (1.8.0)
 readonly SYSROOT="${UP_ACTIONS_SYSROOT:-}"  # racine des fichiers système lus par les contrôles (tests)
 readonly REBOOT_START_MAX=600  # s : au-delà, le système n'a pas redémarré
@@ -703,6 +709,68 @@ copy_stacks()
     write_stacks || true  # ne doit jamais empêcher les actions
 }
 
+# ---------------------------------------------------------------- Mises à jour Debian (1.9.0, SPEC.md §20)
+
+# Date (epoch) de l'index des mises à jour de sécurité, signée par Debian ; vide si aucun index.
+# Debian le republie chaque jour : une date ancienne = listes plus rafraîchies, ou version plus maintenue.
+security_index()
+{
+    local file line stamp newest=""
+    for file in "${SYSROOT}"/var/lib/apt/lists/*security*Release; do
+        [[ -f "$file" ]] || continue
+        line="$(grep -m1 '^Date: ' "$file" || true)"
+        stamp="$(date -u -d "${line#Date: }" +%s 2>/dev/null)" || continue
+        [[ -n "$line" ]] && (( stamp > ${newest:-0} )) && newest="$stamp"
+    done
+    echo "$newest"
+}
+
+# Mises à jour automatiques réellement actives : paquet, réglage d'apt et minuterie. « true » ou « false ».
+unattended_enabled()
+{
+    local installed periodic
+    installed="$(dpkg-query -W -f '${db:Status-Status}' unattended-upgrades 2>/dev/null || true)"
+    periodic="$(apt-config dump --format '%v%n' APT::Periodic::Unattended-Upgrade 2>/dev/null | tail -1)"
+    if [[ "$installed" == "installed" && -n "$periodic" && "$periodic" != "0" ]] \
+        && systemctl is-enabled --quiet apt-daily-upgrade.timer 2>/dev/null; then echo true; else echo false; fi
+}
+
+# Écrit updates.json dans le volume de l'agent. Toute erreur laisse le relevé précédent en place.
+write_updates()
+(
+    set -euo pipefail
+    shopt -s nullglob
+    sim="$(LC_ALL=C timeout 120 nice -n 19 apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null)" \
+        || { log "Mises à jour Debian : simulation d'apt en échec"; exit 1; }
+    last_run="$(stat -c %Y "${SYSROOT}"/var/lib/apt/periodic/{upgrade-stamp,unattended-upgrades-stamp} 2>/dev/null \
+        | sort -n | tail -1 || true)"
+    held="$(apt-mark showhold 2>/dev/null | jq -R -s -c 'split("\n") | map(select(. != "")) | .[:50]')"
+    since="$(jq -c 'if type == "object" then . else {} end' "$SINCE_FILE" 2>/dev/null || true)"
+    packages="$(grep '^Inst ' <<< "$sim" | jq -R -s -c --argjson since "${since:-{\}}" --argjson now "$(date -u +%s)" '
+        [split("\n")[] | capture("^Inst (?<name>[^ ]+)( \\[(?<installed>[^]]*)\\])? \\((?<candidate>[^ ]+) (?<origin>[^)]*)\\)")
+         | {name, installed, candidate, security: (.origin | test("security"; "i"))}
+         | if .security then .since = ($since[.name] // $now) else . end]' || true)"
+    [[ -n "$packages" ]] || packages='[]'
+    jq -c 'map(select(.security) | {(.name): .since}) | add // {}' <<< "$packages" | write_atomic "$SINCE_FILE" 600
+    jq -c --arg checked_at "$(now_iso)" --arg index "$(security_index)" --arg last_run "$last_run" \
+        --argjson enabled "$(unattended_enabled)" --argjson held "$held" '
+        def iso: if . == "" then null else (tonumber | todate) end;
+        {checked_at: $checked_at, total: length, security: (map(select(.security)) | length),
+         security_since: (map(.since // empty) | min | if . == null then null else todate end),
+         security_index_at: ($index | iso), auto_enabled: $enabled, auto_last_run: ($last_run | iso), held: $held,
+         packages: (sort_by((.security | not), .name) | .[:80]
+                    | map({name, installed, candidate, security} | with_entries(select(.value != null))))}' <<< "$packages" \
+        | write_atomic "${VOLUME_DIR}/updates.json" 600
+)
+
+check_updates()
+{
+    [[ -z "$(find "$UPDATES_STAMP" -mmin -60 2>/dev/null)" ]] || return 0
+    command -v apt-get > /dev/null || return 0
+    touch "$UPDATES_STAMP"
+    write_updates || true  # ne doit jamais empêcher les actions
+}
+
 # ---------------------------------------------------------------- Traitement d'une action
 
 already_done() { [[ -s "$DONE_FILE" ]] && grep -q "^$1 " "$DONE_FILE"; }
@@ -802,6 +870,7 @@ main()
     done < <(ordered_actions)
     purge
     copy_stacks
+    check_updates
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
