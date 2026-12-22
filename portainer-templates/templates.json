@@ -22,7 +22,7 @@
           "name": "TRAEFIK_VERSION",
           "label": "Traefik version",
           "description": "Exact image tag (traefik:<version>), never latest or v3.",
-          "default": "v3.8.0",
+          "default": "v3.8.3",
           "preset": true
         }
       ]

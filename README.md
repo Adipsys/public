@@ -245,7 +245,7 @@ Ces variables ne sont pas dans les formulaires ; elles sont vides par défaut et
 | `RADIUS_COMMAND` | HM, HM HA | Commande de démarrage de radius (debug : `freeradius -XXX`). |
 | `SERVER_ALIAS` | DNS Protect | URL secondaire de l'administration. |
 | `TLS_RESOLVER` | HM, HM HA, DNS Protect, STUDIO | `letsencrypt` pour des certificats automatiques (voir [Certificats TLS](#certificats-tls)). |
-| `TRAEFIK_VERSION` | Traefik | Tag exact de l'image Traefik (défaut `v3.8.0`) ; jamais `latest` ni `v3`, qui changent d'image sans décision. |
+| `TRAEFIK_VERSION` | Traefik | Tag exact de l'image Traefik (défaut `v3.8.3`) ; jamais `latest` ni `v3`, qui changent d'image sans décision. |
 
 ### Dashboard Traefik
 
