@@ -100,7 +100,7 @@ log()
 
 die()
 {
-    log "ERREUR : $*"
+    log "ERREUR : $*" >&2  # stdout peut être capturée : stack="$(stack_json)"
     exit 1
 }
 
@@ -137,21 +137,37 @@ api()
         "${PORTAINER_URL%/}/api${path}"
 }
 
-# Cluster Swarm de ce serveur (vide hors Swarm). Un Portainer séparé gère souvent plusieurs environnements, chacun avec
-# ses stacks up-agent, traefik… de même nom : seules les stacks de ce cluster (ou sans cluster, stacks compose) comptent.
+# Cluster Swarm de ce serveur (vide hors Swarm).
 local_swarm_id()
 {
     docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true
 }
 
-# Filtre jq : stacks de ce cluster ($swarm), ou toutes si le serveur n'est pas dans un Swarm.
-readonly LOCAL_STACKS='[.[] | select($swarm == "" or (.SwarmId // "") == "" or .SwarmId == $swarm)]'
+# Garde les stacks (JSON de /stacks, $1) de ce serveur. Un Portainer séparé gère souvent plusieurs environnements, chacun
+# avec ses stacks up-agent, traefik… de même nom. Stack Swarm : même cluster. Stack compose (sans cluster) : son
+# environnement doit être ce serveur (même moteur Docker ou même cluster) ; injoignable ou supprimé, il ne compte pas.
+local_stacks()
+{
+    local swarm engine id info ids='[]'
+    swarm="$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)"
+    engine="$(docker info --format '{{.ID}}' 2>/dev/null || true)"
+    for id in $(jq -r '[.[] | select((.SwarmId // "") == "") | .EndpointId] | unique | .[]' <<< "$1"); do
+        info="$(api GET "/endpoints/${id}/docker/info" --max-time 10 2>/dev/null)" || continue
+        if jq -e --arg swarm "$swarm" --arg engine "$engine" \
+            '($engine != "" and .ID == $engine) or ($swarm != "" and .Swarm.Cluster.ID == $swarm)' <<< "$info" > /dev/null 2>&1; then
+            ids="$(jq -c --argjson id "$id" '. + [$id]' <<< "$ids")"
+        fi
+    done
+    jq -c --arg swarm "$swarm" --argjson ids "$ids" \
+        '[.[] | select(if (.SwarmId // "") == "" then (.EndpointId | IN($ids[])) else .SwarmId == $swarm end)]' <<< "$1"
+}
 
 stack_json()
 {
     local swarm found count
     swarm="$(local_swarm_id)"
-    found="$(api GET /stacks | jq -c --arg name "$STACK" --arg swarm "$swarm" "${LOCAL_STACKS} | map(select(.Name == \$name))")" \
+    found="$(api GET /stacks | jq -c --arg name "$STACK" 'map(select(.Name == $name))')" \
+        && found="$(local_stacks "$found")" \
         || die "liste des stacks illisible (Portainer)"
     count="$(jq 'length' <<< "$found")"
     (( count > 0 )) || die "stack '$STACK' introuvable dans Portainer${swarm:+ pour ce cluster Swarm (${swarm})}"
@@ -577,13 +593,13 @@ purge_old_backups()
 
 do_list()
 {
-    local swarm stacks others
+    local stacks mine others
     load_config
-    swarm="$(local_swarm_id)"
     stacks="$(api GET /stacks)"
-    jq -r --arg swarm "$swarm" "${LOCAL_STACKS}"'[] | [.Name, ((.Env // [])[] | select(.name == "PRODUCT_VERSION") | .value) // "-"] | @tsv' <<< "$stacks" \
+    mine="$(local_stacks "$stacks")"
+    jq -r '.[] | [.Name, ((.Env // [])[] | select(.name == "PRODUCT_VERSION") | .value) // "-"] | @tsv' <<< "$mine" \
         | sort | awk -F'\t' '{ printf "%-30s %s\n", $1, $2 }'
-    others="$(jq --arg swarm "$swarm" "length - (${LOCAL_STACKS} | length)" <<< "$stacks")"
+    others="$(( $(jq 'length' <<< "$stacks") - $(jq 'length' <<< "$mine") ))"
     if (( others > 0 )); then
         echo "(${others} stack(s) d'autres environnements de ce Portainer non listées)"
     fi

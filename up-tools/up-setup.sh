@@ -523,14 +523,31 @@ step_registry()
 
 # ---------------------------------------------------------------- Déploiement
 
-# Stack de ce nom sur ce serveur : un Portainer séparé gère souvent plusieurs environnements avec des stacks de même
-# nom (up-agent, traefik…) ; seules comptent celles du cluster Swarm local (ou sans cluster, stacks compose).
+# Garde les stacks (JSON de /stacks, $1) de ce serveur. Un Portainer séparé gère souvent plusieurs environnements, chacun
+# avec ses stacks up-agent, traefik… de même nom. Stack Swarm : même cluster. Stack compose (sans cluster) : son
+# environnement doit être ce serveur (même moteur Docker ou même cluster) ; injoignable ou supprimé, il ne compte pas.
+local_stacks()
+{
+    local swarm engine id info ids='[]'
+    swarm="$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)"
+    engine="$(docker info --format '{{.ID}}' 2>/dev/null || true)"
+    for id in $(jq -r '[.[] | select((.SwarmId // "") == "") | .EndpointId] | unique | .[]' <<< "$1"); do
+        info="$(api GET "/endpoints/${id}/docker/info" --max-time 10 2>/dev/null)" || continue
+        if jq -e --arg swarm "$swarm" --arg engine "$engine" \
+            '($engine != "" and .ID == $engine) or ($swarm != "" and .Swarm.Cluster.ID == $swarm)' <<< "$info" > /dev/null 2>&1; then
+            ids="$(jq -c --argjson id "$id" '. + [$id]' <<< "$ids")"
+        fi
+    done
+    jq -c --arg swarm "$swarm" --argjson ids "$ids" \
+        '[.[] | select(if (.SwarmId // "") == "" then (.EndpointId | IN($ids[])) else .SwarmId == $swarm end)]' <<< "$1"
+}
+
+# Stack de ce nom sur ce serveur.
 stack_exists()
 {
-    local swarm
-    swarm="$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)"
-    api GET /stacks | jq -e --arg n "$1" --arg swarm "$swarm" \
-        '.[] | select(.Name == $n) | select($swarm == "" or (.SwarmId // "") == "" or .SwarmId == $swarm)' > /dev/null
+    local found
+    found="$(api GET /stacks | jq -c --arg n "$1" 'map(select(.Name == $n))')" || return 1
+    local_stacks "$found" | jq -e 'length > 0' > /dev/null
 }
 
 # Remplace ${NOM} et ${NOM:-défaut} par les valeurs de la liste de variables JSON $2.
@@ -1076,8 +1093,8 @@ main_tools()
     report "Commandes installées : up-update, up-setup et up-actions (dépôt ${REPO_DIR}) ; up-actions lancé chaque minute."
     tools_portainer
     API_KEY="${API_KEY:-${PORTAINER_API_KEY:-}}"
-    stacks="$(api GET /stacks | jq -r --arg swarm "$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)" \
-        '[.[] | select($swarm == "" or (.SwarmId // "") == "" or .SwarmId == $swarm) | .Name] | sort | join(", ")' || true)"
+    stacks="$(api GET /stacks || true)"
+    stacks="$(local_stacks "${stacks:-[]}" | jq -r 'map(.Name) | sort | join(", ")' || true)"
     report "Stacks de ce serveur dans Portainer : ${stacks:-aucune}."
     report "Montée de version : up-update -l, puis up-update -s <stack> -v <version>."
     clear 2>/dev/null || true
