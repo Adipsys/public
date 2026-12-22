@@ -33,6 +33,14 @@
 #                  Traefik (1.6.0) : une stack dont toutes les images sont traefik est mise à jour depuis n'importe quel
 #                  manager ; en cas d'échec up-update remet l'ancienne version (failed, motif rolled_back).
 #
+# Copie des fichiers de stack (1.7.0) : une fois par heure, et après chaque mise à jour, le fichier de chaque stack de ce
+# serveur est lu dans Portainer et déposé tel quel dans le volume de l'agent (stacks.json), avec le nom de ses
+# variables, jamais leur valeur (les mots de passe y sont). L'agent ne l'envoie que si la console le demande. UP_STACK_FILES=0 dans
+# /root/.up-update.conf la désactive.
+#
+# Redémarrage du serveur (1.8.0, action signée `reboot`) : seulement un serveur seul (un nœud Swarm) dont Debian demande
+# le redémarrage, après contrôles (do_reboot) ; le résultat n'est écrit qu'une fois le serveur et ses services revenus.
+#
 # Configuration : /root/.up-update.conf (clé d'API Portainer, comme up-update.sh).
 # Journal : /var/log/up-actions.log. Registre des actions traitées : /var/lib/up-actions/done (90 jours).
 # Les outils se mettent à jour depuis GitHub au plus une fois par heure ; UP_ACTIONS_NO_SELF_UPDATE=1 désactive.
@@ -42,7 +50,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.6.0"
+readonly VERSION="1.8.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -60,6 +68,13 @@ readonly UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 readonly MAX_ACTION_BYTES=65536
 readonly RUNNING_FILE="${STATE_DIR}/running.json"  # mise à jour en cours (update_stack)
 readonly HALT_FILE="${STATE_DIR}/halted"  # dernier échec d'update_stack : « <epoch> <id> » (1.5.0)
+readonly STACKS_STAMP="${STATE_DIR}/last-stacks"  # dernière copie des fichiers de stack (1.7.0)
+readonly REBOOT_FILE="${STATE_DIR}/reboot.json"  # redémarrage demandé, retour pas encore constaté (1.8.0)
+readonly SYSROOT="${UP_ACTIONS_SYSROOT:-}"  # racine des fichiers système lus par les contrôles (tests)
+readonly REBOOT_START_MAX=600  # s : au-delà, le système n'a pas redémarré
+readonly REBOOT_RETURN_MIN=120  # s après le démarrage : avant, Swarm peut encore donner l'état d'avant l'arrêt
+readonly REBOOT_RETURN_MAX=900  # s après le démarrage : services toujours absents = échec
+readonly TEMPLATES_DIR="${REPO_DIR}/stacks"
 readonly UP_UPDATE="${UP_ACTIONS_UP_UPDATE:-${REPO_DIR}/up-tools/up-update.sh}"
 
 # Proxy éventuel du client (up-bootstrap.sh --proxy) : utilisé pour joindre le registre, jamais pour Portainer.
@@ -444,7 +459,7 @@ run_update()
     if [[ "$state" == "failed" ]]; then
         halt_queue "$id"
     fi
-    rm -f "$RUNNING_FILE"
+    rm -f "$RUNNING_FILE" "$STACKS_STAMP"  # fichiers de stack relus au passage suivant
 }
 
 # Vrai si l'action $1 (charge) attendait déjà son tour au dernier échec d'update_stack sur ce serveur : émise avant
@@ -465,6 +480,227 @@ halt_queue()
 {
     printf '%s %s\n' "$(date -u +%s)" "$1" | write_atomic "$HALT_FILE" 600
     log "update_stack en échec : file arrêtée (actions émises avant maintenant refusées)"
+}
+
+# ---------------------------------------------------------------- reboot (1.8.0, SPEC.md §19)
+
+boot_id() { cat "${SYSROOT}/proc/sys/kernel/random/boot_id" 2>/dev/null || true; }
+
+# Services Swarm au complet (« nom ») ; ceux à 0 réplica ou déjà en défaut avant l'arrêt ne sont pas attendus après.
+services_up()
+{
+    docker service ls --format '{{.Name}}|{{.Replicas}}' 2>/dev/null \
+        | awk -F'|' '{split($2, r, /[\/ ]/); if (r[2] > 0 && r[1] >= r[2]) print $1}'
+}
+
+# Conteneurs lancés hors Swarm (Portainer…) : « nom|politique de redémarrage ».
+plain_containers()
+{
+    local ids
+    ids="$(docker ps -q 2>/dev/null)" || return 1
+    [[ -n "$ids" ]] || return 0
+    # shellcheck disable=SC2086
+    docker inspect --format \
+        '{{index .Config.Labels "com.docker.swarm.service.id"}}|{{.HostConfig.AutoRemove}}|{{.Name}}|{{.HostConfig.RestartPolicy.Name}}' \
+        $ids 2>/dev/null | awk -F'|' '($1 == "" || $1 == "<no value>") && $2 != "true" {sub("^/", "", $3); print $3 "|" $4}'
+}
+
+# Motif qui empêche de redémarrer maintenant (code court), vide si tout est bon. Dans le doute : un motif.
+reboot_blocker()
+{
+    local latest mount avail unit policies
+    command -v pgrep > /dev/null && command -v systemctl > /dev/null && [[ -n "$(boot_id)" ]] || { echo check; return; }
+    [[ -e "${SYSROOT}/run/reboot-required" ]] || { echo not_needed; return; }
+    ! multi_node || { echo cluster; return; }
+    # Rien en cours : mise à jour de stack, outils up-*, sauvegarde ou restauration, installation de paquets.
+    if [[ -f "$RUNNING_FILE" ]] || pgrep -f '(up-update|up-setup|up-bootstrap|portainer-update)\.sh' > /dev/null; then
+        echo busy; return
+    fi
+    if pgrep -f 'docker-(db|volume|engine)-backup\.sh|docker-hm-restore\.sh' > /dev/null \
+        || pgrep -x 'mysqldump|mariadb-dump|mariabackup|mariadb-backup|xtrabackup' > /dev/null; then
+        echo backup; return
+    fi
+    if pgrep -x 'apt|apt-get|aptitude|dpkg' > /dev/null || pgrep -f 'bin/unattended-upgrade( |$)' > /dev/null \
+        || [[ -n "$(dpkg --audit 2>&1)" ]]; then
+        echo packages; return
+    fi
+    # Le système doit pouvoir démarrer seul : noyau complet, place disque, aucun disque à déverrouiller à la main.
+    latest="$(find "${SYSROOT}/boot" -maxdepth 1 -name 'vmlinuz-*' 2>/dev/null | sort -V | tail -n 1)"
+    [[ -n "$latest" && -s "$latest" && -s "${latest/vmlinuz-/initrd.img-}" ]] || { echo kernel; return; }
+    for mount in / /var/lib/docker; do
+        avail="$(df -Pk "$mount" 2>/dev/null | awk 'NR == 2 {print $4}')"
+        [[ "$avail" =~ ^[0-9]+$ ]] && (( avail >= 1048576 )) || { echo disk; return; }
+    done
+    if awk '!/^[[:space:]]*(#|$)/ && ($3 == "" || $3 == "none" || $3 == "-") {found = 1} END {exit !found}' \
+            "${SYSROOT}/etc/crypttab" 2>/dev/null \
+        || { command -v zfs > /dev/null && zfs get -H -o value keylocation 2>/dev/null | grep -x prompt > /dev/null; }; then
+        echo crypt; return
+    fi
+    # Docker et cron (qui lance ce script) doivent revenir seuls, ainsi que les conteneurs hors Swarm.
+    for unit in docker cron; do
+        systemctl is-enabled --quiet "$unit" 2>/dev/null || { echo boot; return; }
+    done
+    policies="$(plain_containers)" || { echo check; return; }
+    if grep -vE '^$|\|(always|unless-stopped)$' <<< "$policies" > /dev/null; then
+        echo restart_policy; return
+    fi
+}
+
+# Retourne 1 si l'action doit rester en attente (heure de début pas encore atteinte).
+do_reboot()
+{
+    local payload="$1" not_before latest reason services containers
+    not_before="$(date -u -d "$(jq -r '.not_before // empty' "$payload")" +%s 2>/dev/null || echo 0)"
+    latest="$(date -u -d "$(jq -r '.latest // empty' "$payload")" +%s 2>/dev/null || echo 0)"
+    # `date -d ""` donne minuit : les deux champs doivent être présents
+    if [[ -z "$(jq -r '.not_before // empty' "$payload")" || -z "$(jq -r '.latest // empty' "$payload")" ]] \
+        || (( not_before == 0 || latest < not_before )); then
+        write_result refused fields reboot; return 0
+    fi
+    (( not_before <= $(date -u +%s) )) || return 1
+    if (( latest < $(date -u +%s) )); then
+        write_result refused late reboot; return 0  # hors du créneau choisi : ne jamais redémarrer plus tard
+    fi
+    reason="$(reboot_blocker)" || reason="check"
+    if [[ -n "$reason" ]]; then
+        write_result refused "$reason" reboot; return 0
+    fi
+    services="$(services_up | jq -R -s 'split("\n") | map(select(. != ""))')"
+    containers="$(plain_containers | cut -d'|' -f1 | jq -R -s 'split("\n") | map(select(. != ""))')"
+    # Registre « done » et état d'abord, forcés sur le disque : l'action ne peut pas être rejouée après le démarrage.
+    printf '%s %s\n' "$ACTION_ID" "$(date -u +%s)" >> "$DONE_FILE"
+    jq -n --arg id "$ACTION_ID" --arg boot_id "$(boot_id)" --argjson asked_at "$(date -u +%s)" \
+        --argjson services "$services" --argjson containers "$containers" \
+        '{id: $id, boot_id: $boot_id, asked_at: $asked_at, services: $services, containers: $containers}' \
+        | write_atomic "$REBOOT_FILE" 600
+    log "reboot : contrôles passés, redémarrage du serveur"
+    sync
+    if ! systemctl reboot; then
+        rm -f "$REBOOT_FILE"
+        write_result failed command reboot
+    fi
+    return 0
+}
+
+# Services et conteneurs notés avant l'arrêt et pas encore revenus.
+reboot_missing()
+{
+    local up running name
+    up="$(services_up)"
+    running="$(docker ps --format '{{.Names}}' 2>/dev/null)" || { echo docker; return; }
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        # Le conteneur doit aussi exister ici : l'état de Swarm seul peut dater d'avant l'arrêt.
+        grep -qxF -- "$name" <<< "$up" \
+            && [[ -n "$(docker ps -q --filter "label=com.docker.swarm.service.name=${name}" 2>/dev/null)" ]] || echo "$name"
+    done < <(jq -r '.services[]' "$REBOOT_FILE")
+    while IFS= read -r name; do
+        [[ -z "$name" ]] || grep -qxF -- "$name" <<< "$running" || echo "$name"
+    done < <(jq -r '.containers[]' "$REBOOT_FILE")
+}
+
+# Suite d'un redémarrage demandé. Retourne 1 tant qu'il n'est pas terminé : aucune autre action n'est prise.
+check_reboot()
+{
+    local asked uptime missing
+    [[ -f "$REBOOT_FILE" ]] || return 0
+    ACTION_ID="$(jq -r '.id // empty' "$REBOOT_FILE" 2>/dev/null || true)"
+    asked="$(jq -r '.asked_at // 0' "$REBOOT_FILE" 2>/dev/null || echo 0)"
+    if [[ ! "$ACTION_ID" =~ $UUID_RE || ! "$asked" =~ ^[0-9]+$ ]]; then
+        rm -f "$REBOOT_FILE"; ACTION_ID=""; return 0
+    fi
+    if [[ "$(boot_id)" == "$(jq -r '.boot_id' "$REBOOT_FILE")" ]]; then
+        (( $(date -u +%s) - asked >= REBOOT_START_MAX )) || return 1
+        write_result failed not_rebooted reboot
+    else
+        uptime="$(awk '{print int($1)}' "${SYSROOT}/proc/uptime" 2>/dev/null || echo 0)"
+        (( uptime >= REBOOT_RETURN_MIN )) || return 1
+        missing="$(reboot_missing)"
+        if [[ -z "$missing" ]]; then
+            write_result "done" "" reboot
+        elif (( uptime < REBOOT_RETURN_MAX )); then
+            return 1
+        else
+            log "reboot : pas revenus après $((uptime / 60)) min : $(tr '\n' ' ' <<< "$missing")"
+            write_result failed services reboot
+        fi
+    fi
+    rm -f "$REBOOT_FILE"
+    ACTION_ID=""
+}
+
+# ---------------------------------------------------------------- Copie des fichiers de stack (1.7.0, SPEC.md §18)
+
+# Stacks Portainer (JSON de /stacks, $1) de ce serveur : même règle que local_stacks de up-update.sh.
+local_stacks()
+{
+    local swarm engine id info ids='[]'
+    swarm="$(docker info --format '{{.Swarm.Cluster.ID}}' 2>/dev/null || true)"
+    engine="$(docker info --format '{{.ID}}' 2>/dev/null || true)"
+    for id in $(jq -r '[.[] | select((.SwarmId // "") == "") | .EndpointId] | unique | .[]' <<< "$1"); do
+        info="$(portainer GET "/endpoints/${id}/docker/info" 2>/dev/null)" || continue
+        if jq -e --arg swarm "$swarm" --arg engine "$engine" \
+            '($engine != "" and .ID == $engine) or ($swarm != "" and .Swarm.Cluster.ID == $swarm)' <<< "$info" > /dev/null 2>&1; then
+            ids="$(jq -c --argjson id "$id" '. + [$id]' <<< "$ids")"
+        fi
+    done
+    jq -c --arg swarm "$swarm" --argjson ids "$ids" \
+        '[.[] | select(if (.SwarmId // "") == "" then (.EndpointId | IN($ids[])) else .SwarmId == $swarm end)]' <<< "$1"
+}
+
+# Modèle public dont vient un fichier de stack (entrée standard), d'après ses images ; vide si aucun.
+template_of()
+{
+    local images
+    images="$(grep -E '^[[:space:]]*image:' || true)"
+    case "$images" in
+        *hm-ha-master*) echo hotspotmanager-ha.yml ;;
+        *hm-ha-web*) echo hotspotmanager.yml ;;
+        *dnsp-ha-web*) echo dnsprotect.yml ;;
+        *studio-ha-web*) echo studio.yml ;;
+        *hm-rsyslog*) echo rsyslog.yml ;;
+        */up-agent:*) echo up-agent.yml ;;
+        *traefik:*) echo traefik.yml ;;
+    esac
+}
+
+# Écrit stacks.json dans le volume de l'agent. Toute erreur laisse la copie précédente en place.
+write_stacks()
+(
+    set -euo pipefail
+    stacks="$(portainer GET /stacks)" && stacks="$(local_stacks "$stacks")" || { log "Fichiers de stack : Portainer illisible"; exit 1; }
+    items=""
+    while IFS= read -r stack; do
+        [[ -n "$stack" ]] || continue
+        name="$(jq -r '.Name' <<< "$stack")"
+        content="$(portainer GET "/stacks/$(jq -r '.Id' <<< "$stack")/file" | jq -r '.StackFileContent // empty')" || content=""
+        if [[ -z "$content" || "${#content}" -gt 100000 ]]; then
+            log "Fichier de la stack ${name} absent ou trop long : non copié"; continue
+        fi
+        template="$(template_of <<< "$content")"
+        [[ -n "$template" && -f "${TEMPLATES_DIR}/${template}" ]] || template=""
+        item="$(jq -cnS --arg stack "$name" --arg content "$content" --arg template_name "$template" \
+            --arg template "$([[ -z "$template" ]] || cat "${TEMPLATES_DIR}/${template}")" \
+            --argjson variables "$(jq -c '[(.Env // [])[].name] | unique' <<< "$stack")" \
+            '{stack: $stack, content: $content, variables: $variables}
+             + (if $template_name == "" then {} else {template_name: $template_name, template: $template} end)')"
+        items+="$(jq -c --arg sha "$(sha256sum <<< "$item" | cut -d' ' -f1)" '. + {sha256: $sha}' <<< "$item")"$'\n'
+    done < <(jq -c 'group_by(.Name) | map(max_by(.Id)) | .[:50][]' <<< "$stacks")
+    printf '%s' "$items" | jq -c -s --arg checked_at "$(now_iso)" '{checked_at: $checked_at, stacks: .}' \
+        | write_atomic "${VOLUME_DIR}/stacks.json" 600
+)
+
+copy_stacks()
+{
+    [[ -z "$(find "$STACKS_STAMP" -mmin -60 2>/dev/null)" ]] || return 0
+    [[ ! -f "$RUNNING_FILE" ]] || return 0
+    touch "$STACKS_STAMP"
+    load_portainer || return 0
+    if [[ "${UP_STACK_FILES:-1}" == "0" ]]; then
+        rm -f "${VOLUME_DIR}/stacks.json"
+        return 0
+    fi
+    write_stacks || true  # ne doit jamais empêcher les actions
 }
 
 # ---------------------------------------------------------------- Traitement d'une action
@@ -515,6 +751,7 @@ process()
     case "$type" in
         set_registry) do_set_registry "$payload" ;;
         update_stack) do_update_stack "$payload" || return 0 ;;  # pas encore l'heure : action conservée
+        reboot) do_reboot "$payload" || return 0 ;;
         *) write_result refused unknown "$type" ;;
     esac
     rm -f "$file"
@@ -554,14 +791,17 @@ main()
     write_executor
     install -d -m 700 "${VOLUME_DIR}/results"
     check_running
+    check_reboot || exit 0  # redémarrage en cours : rien d'autre avant le retour des services
     WORK="$(mktemp -d)"
     shopt -s nullglob
     while IFS= read -r file; do
         [[ -n "$file" ]] || continue
         process "$file"
         ACTION_ID=""
+        [[ ! -f "$REBOOT_FILE" ]] || exit 0  # le serveur s'arrête
     done < <(ordered_actions)
     purge
+    copy_stacks
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
