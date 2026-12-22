@@ -14,7 +14,7 @@
 # Étapes d'une mise à jour :
 #   1. vérifications (version plus récente que l'installée, stack saine, place disque) et téléchargement des images de la nouvelle version
 #      par Portainer (identifiants du registre) : une version inexistante est refusée avant toute coupure ;
-#   2. sauvegarde de la base (mysqldump) et des volumes de données dans /backups/pre-update/ ;
+#   2. sauvegarde de la base (mariadb-dump ou mysqldump) et des volumes de données dans /backups/pre-update/ ;
 #   3. changement de PRODUCT_VERSION par l'API Portainer (la stack reste gérée par Portainer) ;
 #      à partir de la 3.43.0, le fichier de la stack Hotspot Manager est aussi basculé de l'image
 #      memcached de Docker Hub (Debian 9, obsolète) vers l'image Adipsys hm-memcached (voir migrate_stack_file) ;
@@ -46,7 +46,7 @@ readonly LOG_FILE="${UP_UPDATE_LOG:-/var/log/up-update.log}"
 readonly LOCK_FILE="${UP_UPDATE_LOCK:-/run/up-update.lock}"
 readonly RETENTION="${UP_UPDATE_RETENTION:-3}"
 readonly POLL="${UP_UPDATE_POLL:-10}"
-# Volumes non sauvegardés : la base (sauvegardée par mysqldump), les logs, les index Elasticsearch.
+# Volumes non sauvegardés : la base (sauvegardée par un export SQL), les logs, les index Elasticsearch.
 readonly VOLUME_EXCLUDE="${UP_UPDATE_VOLUME_EXCLUDE:-db_vol|logs|dashboard}"
 readonly DB_SERVICE_PATTERN='_(hm-db-seed|hm-db|dnsp-db|studio-db)\.'
 # Lignes de log signalées après une mise à jour (expression régulière étendue, sans casse).
@@ -64,6 +64,19 @@ ASSUME_YES=0
 HTTP_CHECK=1
 IMAGE_CHECK=1
 LIST=0
+ENGAGED=0   # 1 dès que la stack va être modifiée
+
+# Tant que rien n'est modifié, toute erreur sort avec le code 1 (« refusée avant toute modification » dans la console),
+# quel que soit le code de la commande en cause ; les codes 2 et plus annoncent une mise à jour engagée.
+on_exit()
+{
+    local code=$?
+    if (( code > 1 && ! ENGAGED )); then
+        log "ERREUR : arrêt inattendu (code ${code}) avant toute modification de la stack"
+        exit 1
+    fi
+}
+trap on_exit EXIT
 
 usage()
 {
@@ -475,7 +488,7 @@ stack_without_db()
 
 backup()
 {
-    local dir="$1" without_db="${2:-0}" db volume mountpoint
+    local dir="$1" without_db="${2:-0}" db volume mountpoint reason
 
     mkdir -p "$dir"
 
@@ -486,8 +499,14 @@ backup()
         [[ -n "$db" ]] || die "aucun conteneur de base de la stack sur ce serveur (en HA, lancer sur le nœud principal)"
 
         log "Sauvegarde de la base (${db}) ..."
-        docker exec "$db" sh -c 'exec mysqldump -u root --password="$MYSQL_ROOT_PASSWORD" --all-databases --single-transaction --routines --events' \
-            | gzip -6 > "${dir}/database.sql.gz"
+        # Les images MariaDB récentes (hm-ha-db 3.42.0) n'ont plus mysqldump, seulement mariadb-dump.
+        if ! docker exec "$db" sh -c 'exec "$(command -v mariadb-dump || command -v mysqldump || echo mysqldump)" -u root --password="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" --all-databases --single-transaction --routines --events' \
+            2> "${dir}/database.err" | gzip -6 > "${dir}/database.sql.gz"; then
+            reason="$(grep -v 'Using a password' "${dir}/database.err" | tail -n 3 | paste -sd' ' - | cut -c1-300 || true)"
+            rm -f "${dir}/database.sql.gz"
+            die "sauvegarde de la base impossible : ${reason:-raison inconnue}. La stack n'a pas été modifiée."
+        fi
+        rm -f "${dir}/database.err"
         gzip -t "${dir}/database.sql.gz"
         [[ $(gzip -dc "${dir}/database.sql.gz" | head -c 4096 | wc -c) -gt 0 ]] || die "sauvegarde de la base vide"
         log "Base sauvegardée : $(du -h "${dir}/database.sql.gz" | cut -f1)"
@@ -496,7 +515,8 @@ backup()
     for volume in $(data_volumes); do
         mountpoint="$(docker volume inspect -f '{{.Mountpoint}}' "$volume")"
         log "Sauvegarde du volume ${volume} ..."
-        tar -czf "${dir}/volume-${volume}.tar.gz" -C "$mountpoint" .
+        tar -czf "${dir}/volume-${volume}.tar.gz" -C "$mountpoint" . \
+            || die "sauvegarde du volume ${volume} impossible. La stack n'a pas été modifiée."
     done
 }
 
@@ -510,7 +530,7 @@ restore()
 
         log "Restauration de la base dans ${db} ..."
         gzip -dc "${dir}/database.sql.gz" \
-            | docker exec -i "$db" sh -c 'exec mysql -u root --password="$MYSQL_ROOT_PASSWORD"'
+            | docker exec -i "$db" sh -c 'exec "$(command -v mariadb || command -v mysql || echo mysql)" -u root --password="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'
     else
         log "Pas de sauvegarde de base (stack sans base) : base non restaurée"
     fi
@@ -603,6 +623,7 @@ do_update()
     log "Sauvegarde terminée : ${dir}"
 
     log "Mise à jour de la stack par l'API Portainer ..."
+    ENGAGED=1
     since="$(date +%s)"
     update_stack_version "$stack" "$VERSION" "$new_file"
 
@@ -660,6 +681,7 @@ do_rollback()
     echo
     confirm "Restaurer la sauvegarde ?" || die "annulé"
 
+    ENGAGED=1
     log "Arrêt des services applicatifs ..."
     for service in $(stack_services); do
         [[ "$service" =~ _(hm-db-seed|hm-db|dnsp-db|studio-db)$ ]] && continue
