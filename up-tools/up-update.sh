@@ -6,7 +6,7 @@
 #   up-update.sh -s STACK --rollback DOSSIER [-y]     restaure la sauvegarde et l'ancienne version (support Adipsys)
 #
 # Options :
-#   -t SECONDES   délai d'attente de la mise à jour (défaut 900)
+#   -t SECONDES   délai d'attente de la mise à jour (défaut 900, 300 pour Traefik)
 #   -y            pas de confirmation interactive
 #   --no-http     ne pas tester la page de connexion
 #   --no-image-check  ne pas vérifier ni télécharger les images avant la mise à jour
@@ -23,7 +23,13 @@
 #      dans les logs, ex. hm-web) et que la page de connexion réponde ;
 #   5. contrôle des logs des services depuis la mise à jour (copiés dans DOSSIER/logs/) :
 #      migration de base commencée sans être terminée, lignes d'erreur.
-# Codes de sortie : 0 réussite, 2 échec, 3 réussite avec erreurs dans les logs. Dans les deux derniers cas,
+# Stack Traefik (toutes ses images sont traefik) : la version est celle de l'image (« 3.8.3 » ou « v3.8.3 »), pas
+# PRODUCT_VERSION. Même version majeure seulement (la migration v2 → v3 demande de revoir la configuration). Les sites
+# publiés qui répondaient avant doivent répondre après ; sinon l'ancienne version est remise automatiquement : Traefik
+# n'a pas de base, ce retour arrière ne perd aucune donnée.
+#
+# Codes de sortie : 0 réussite, 2 échec, 3 réussite avec erreurs dans les logs, 4 échec avec retour automatique à
+# l'ancienne version (Traefik). En cas d'échec ou d'erreurs d'un produit,
 # l'outil renvoie vers le support Adipsys : le retour arrière efface des données, il n'est pas proposé.
 # Les migrations de base ne sont pas réversibles : en cas d'échec, le retour arrière restaure
 # la sauvegarde (il efface les données écrites depuis la mise à jour) et se lance à la main.
@@ -59,7 +65,7 @@ readonly HM_MEMCACHED_MIN_VERSION="3.43.0"
 STACK=""
 VERSION=""
 ROLLBACK_DIR=""
-TIMEOUT=900
+TIMEOUT=""
 ASSUME_YES=0
 HTTP_CHECK=1
 IMAGE_CHECK=1
@@ -192,13 +198,21 @@ target_images()
 # ou n'est pas accessible.
 pull_images()
 {
-    local stack="$1" version="$2" file="$3" endpoint_id registries images image repo tag host registry_id code body reason
+    local stack="$1" version="$2" file="$3" images
+
+    images="$(target_images "$stack" "$version" "$file")"
+    [[ -n "$images" ]] || { log "Aucune image ne dépend de PRODUCT_VERSION : vérification ignorée"; return 0; }
+    pull_image_list "$stack" "$version" "$images"
+}
+
+# Télécharge les images $3 (une par ligne) de la version $2, dans l'environnement Portainer de la stack $1.
+pull_image_list()
+{
+    local stack="$1" version="$2" images="$3" endpoint_id registries image repo tag host registry_id code body reason
     local auth=()
 
     endpoint_id="$(jq -r '.EndpointId' <<< "$stack")"
     registries="$(api GET /registries 2>/dev/null || echo '[]')"
-    images="$(target_images "$stack" "$version" "$file")"
-    [[ -n "$images" ]] || { log "Aucune image ne dépend de PRODUCT_VERSION : vérification ignorée"; return 0; }
 
     body="$(mktemp)"
     while read -r image; do
@@ -226,10 +240,11 @@ pull_images()
     log "Images de la version ${version} disponibles"
 }
 
-# Redéploie la stack avec la version $2 et le fichier de stack $3.
+# Redéploie la stack $1 avec la version $2 et le fichier de stack $3. $4 : variable de la stack qui porte la version
+# (défaut PRODUCT_VERSION) ; « - » si la version est écrite dans le fichier (variables inchangées).
 update_stack_version()
 {
-    local stack="$1" new_version="$2" stack_file="$3"
+    local stack="$1" new_version="$2" stack_file="$3" variable="${4:-PRODUCT_VERSION}"
     local stack_id endpoint_id payload
 
     stack_id="$(jq -r '.Id' <<< "$stack")"
@@ -238,12 +253,14 @@ update_stack_version()
     payload="$(jq -n \
         --arg file "$stack_file" \
         --arg version "$new_version" \
+        --arg variable "$variable" \
         --argjson env "$(jq '.Env // []' <<< "$stack")" \
         '{
             stackFileContent: $file,
-            env: ( if any($env[]; .name == "PRODUCT_VERSION")
-                   then [ $env[] | if .name == "PRODUCT_VERSION" then .value = $version else . end ]
-                   else $env + [ { name: "PRODUCT_VERSION", value: $version } ] end ),
+            env: ( if $variable == "-" then $env
+                   elif any($env[]; .name == $variable)
+                   then [ $env[] | if .name == $variable then .value = $version else . end ]
+                   else $env + [ { name: $variable, value: $version } ] end ),
             prune: false,
             pullImage: true
         }')"
@@ -578,6 +595,13 @@ do_update()
 
     load_config
     stack="$(stack_json)"
+    file="$(stack_file_content "$stack")"
+    if traefik_file "$file"; then
+        TIMEOUT="${TIMEOUT:-300}"
+        do_update_traefik "$stack" "$file"
+        return
+    fi
+    TIMEOUT="${TIMEOUT:-900}"
     current="$(stack_env_value "$stack" PRODUCT_VERSION)"
     [[ -n "$current" ]] || die "la stack n'a pas de variable PRODUCT_VERSION"
     [[ "$current" != "$VERSION" ]] || die "la stack est déjà en version ${VERSION}"
@@ -595,7 +619,6 @@ do_update()
     needed=1048576   # 1 Go minimum
     (( free > needed )) || die "moins de 1 Go libre dans ${BACKUP_ROOT}"
 
-    file="$(stack_file_content "$stack")"
     new_file="$(target_stack_file "$stack" "$file" "$VERSION")"
 
     if (( IMAGE_CHECK )); then
@@ -645,6 +668,174 @@ do_update()
     exit 2
 }
 
+# ---------------------------------------------------------------- Traefik
+
+readonly TRAEFIK_IMAGE_RE='^[[:space:]]*image:[[:space:]]*["'"'"']?([^"'"'"'[:space:]]*/)?traefik:([^"'"'"'[:space:]]+)["'"'"']?[[:space:]]*(#.*)?$'
+
+# Vrai si le fichier de stack $1 ne contient qu'une image, et que c'est Traefik.
+traefik_file()
+{
+    [[ "$(grep -cE '^[[:space:]]*image:' <<< "$1")" == "1" ]] && grep -qE "$TRAEFIK_IMAGE_RE" <<< "$1"
+}
+
+# Variable de la stack qui porte la version (« image: traefik:${TRAEFIK_VERSION:-v3.8.0} »), ou « - ».
+traefik_variable()
+{
+    local tag
+    tag="$(sed -nE "s~${TRAEFIK_IMAGE_RE}~\\2~p" <<< "$1")"
+    if [[ "$tag" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)(:?-[^}]*)?\}$ ]]; then
+        echo "${BASH_REMATCH[1]}"
+    else
+        echo "-"
+    fi
+}
+
+# Fichier de stack $1 avec la version exacte $2 (« v3.8.3 ») ; inchangé si la version vient d'une variable.
+traefik_target_file()
+{
+    if [[ "$(traefik_variable "$1")" != "-" ]]; then
+        printf '%s\n' "$1"
+    else
+        sed -E "/${TRAEFIK_IMAGE_RE//\//\\/}/ s~traefik:[^\"'[:space:]]+~traefik:$2~" <<< "$1"
+    fi
+}
+
+# Version réelle de Traefik (sans « v ») : label de l'image en service, sinon son tag s'il est exact ; vide si inconnue.
+traefik_version()
+{
+    local service image version
+    service="$(stack_services | head -n 1)"
+    [[ -n "$service" ]] || return 0
+    image="$(docker service inspect -f '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "$service")"
+    version="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image" 2>/dev/null || true)"
+    [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { version="${image%%@*}"; version="${version##*:}"; }
+    [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] && echo "${version#v}"
+    return 0
+}
+
+# Nombre de tâches en cours de la stack, tous nœuds confondus (Traefik tourne en général sur chaque manager).
+traefik_running()
+{
+    local service total=0 count
+    for service in $(stack_services); do
+        count="$(docker service ps "$service" --filter desired-state=running --format '{{.CurrentState}}' | grep -c '^Running' || true)"
+        total=$(( total + count ))
+    done
+    echo "$total"
+}
+
+# Sites publiés par Traefik qui répondent sur ce serveur : « nom code » par ligne (30 au plus). Le nom inconnu
+# « up-update.invalid », auquel Traefik répond 404, sert de témoin même si aucun site ne répond.
+traefik_sites()
+{
+    local host code
+    code="$(http_code up-update.invalid)"
+    [[ "$code" == "404" ]] && echo "up-update.invalid 404"
+    while read -r host; do
+        [[ -n "$host" ]] || continue
+        code="$(http_code "$host")"
+        if [[ "$code" =~ ^([23]..|401|403)$ ]]; then echo "$host $code"; fi
+    done < <(docker service ls -q | while read -r id; do
+                 docker service inspect -f '{{json .Spec.Labels}}' "$id" 2>/dev/null || true
+             done | jq -r 'to_entries[]? | select(.key | test("^traefik\\.http\\.routers\\..*\\.rule$")) | .value' \
+                  | grep -oE 'Host\([^)]*\)' | grep -oE '`[^`]+`' | tr -d '`' | sort -u | head -n 30 || true)
+    return 0
+}
+
+# Attend que Traefik soit à jour (début $1), que $2 tâches tournent et que les sites $3 répondent comme avant.
+wait_for_traefik()
+{
+    local since="$1" expected="$2" sites="$3" deadline state="" host before code bad=""
+
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    sleep "$POLL"
+    while (( $(date +%s) < deadline )); do
+        state="$(stack_state "$since")"
+        [[ "$state" != fail:* ]] || { log "Échec : ${state#fail:}"; return 1; }
+        if [[ "$state" == "ok" ]] && (( $(traefik_running) >= expected )); then
+            bad=""
+            while read -r host before; do
+                [[ -n "$host" ]] || continue
+                code="$(http_code "$host")"
+                [[ "$code" == "$before" || ( "$before" != "404" && "$code" =~ ^[23] ) ]] || bad+="${bad:+, }${host} (${before} → ${code})"
+            done <<< "$sites"
+            [[ -n "$bad" ]] || return 0
+        fi
+        sleep "$POLL"
+    done
+    log "Délai dépassé (${TIMEOUT}s). Dernier état : ${state:-?}${bad:+, sites qui ne répondent plus comme avant : ${bad}}"
+    return 1
+}
+
+do_update_traefik()
+{
+    local stack="$1" file="$2" current state variable new_file image expected sites dir since free count
+
+    VERSION="${VERSION#v}"
+    [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version de Traefik exacte attendue (exemple : 3.8.3)"
+    current="$(traefik_version)"
+    [[ -n "$current" ]] || die "version actuelle de Traefik inconnue : rien n'est fait"
+    [[ "$current" != "$VERSION" ]] || die "Traefik est déjà en version ${VERSION}"
+    version_ge "$VERSION" "$current" || die "la version ${VERSION} est antérieure à la version installée ${current} : descente de version interdite"
+    [[ "${VERSION%%.*}" == "${current%%.*}" ]] \
+        || die "passage de Traefik ${current} à ${VERSION} : changement de version majeure, migration à préparer à la main"
+
+    state="$(stack_state)"
+    [[ "$state" == "ok" ]] || die "Traefik n'est pas sain avant la mise à jour (${state}) : corriger d'abord"
+    mkdir -p "$BACKUP_ROOT"
+    free="$(df -Pk "$BACKUP_ROOT" | awk 'NR==2 {print $4}')"
+    (( free > 1048576 )) || die "moins de 1 Go libre dans ${BACKUP_ROOT}"
+
+    variable="$(traefik_variable "$file")"
+    new_file="$(traefik_target_file "$file" "v${VERSION}")"
+    if (( IMAGE_CHECK )); then
+        image="$(sed -nE "s~${TRAEFIK_IMAGE_RE}~\\1~p" <<< "$file")traefik:v${VERSION}"
+        pull_image_list "$stack" "$VERSION" "$image"
+    fi
+    expected="$(traefik_running)"
+    sites=""
+    (( HTTP_CHECK )) && sites="$(traefik_sites)"
+    count="$(grep -c . <<< "$sites" || true)"
+
+    log "Mise à jour de Traefik ${current} → ${VERSION} (${expected} instance(s), ${count} réponse(s) à contrôler)"
+    echo "  Tous les sites publiés par ce Traefik sont coupés quelques secondes."
+    confirm "Lancer la mise à jour ?" || die "annulé"
+
+    dir="${BACKUP_ROOT}/${STACK}-${current}-$(date +%Y%m%d-%H%M%S)"
+    backup "$dir" 1
+    jq '{Id, Name, EndpointId, Env}' <<< "$stack" > "${dir}/stack.json"
+    printf '%s\n' "$file" > "${dir}/stack-file.yml"
+    printf '%s\n' "$sites" > "${dir}/sites.txt"
+    printf 'STACK=%s\nFROM_VERSION=%s\nTO_VERSION=%s\nDATE=%s\n' \
+        "$STACK" "$current" "$VERSION" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "${dir}/update.env"
+    log "Sauvegarde terminée : ${dir}"
+
+    ENGAGED=1
+    since="$(date +%s)"
+    if update_stack_version "$stack" "v${VERSION}" "$new_file" "$variable" && wait_for_traefik "$since" "$expected" "$sites"; then
+        if check_logs "$since" "$dir"; then
+            log "Mise à jour réussie : ${STACK} en version ${VERSION}"
+            purge_old_backups
+            return 0
+        fi
+        log "Mise à jour terminée en version ${VERSION}, mais avec des erreurs dans les logs (${dir}/logs/)."
+        exit 3
+    fi
+
+    check_logs "$since" "$dir" || true
+    log "La mise à jour n'a pas abouti : retour à Traefik ${current} ..."
+    since="$(date +%s)"
+    # Version exacte, même si l'ancien fichier avait un tag flottant : « latest » ramènerait une autre version.
+    if update_stack_version "$stack" "v${current}" "$(traefik_target_file "$file" "v${current}")" "$variable" \
+        && wait_for_traefik "$since" "$expected" "$sites"; then
+        log "Retour arrière terminé : Traefik ${current} de nouveau en service. Contacter le support Adipsys : support@adipsys.com (${dir})"
+        exit 4
+    fi
+    log "ERREUR : Traefik ne répond pas comme avant, même en version ${current} : intervention immédiate du support Adipsys (support@adipsys.com, ${dir})"
+    docker stack ps "$STACK" --no-trunc 2>&1 | head -n 20 | tee -a "$LOG_FILE" || true
+    exit 2
+}
+
 # Le retour arrière efface les données écrites depuis la mise à jour : il est décidé avec le support.
 contact_support()
 {
@@ -662,6 +853,7 @@ contact_support()
 
 do_rollback()
 {
+    TIMEOUT="${TIMEOUT:-900}"
     local stack from_version service replicas since entry file
     local saved_replicas=()
 
@@ -775,7 +967,7 @@ if (( LIST )); then
 fi
 
 [[ -n "$STACK" ]] || usage
-[[ "$TIMEOUT" =~ ^[0-9]+$ ]] || usage
+[[ "$TIMEOUT" =~ ^[0-9]*$ ]] || usage
 
 exec 9> "$LOCK_FILE"
 flock -n 9 || { echo "Une autre exécution de up-update est en cours."; exit 1; }

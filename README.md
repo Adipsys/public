@@ -204,6 +204,11 @@ up-update.sh -s hotspotmanager --rollback /backups/pre-update/hotspotmanager-3.4
 
 Elle arrête les services applicatifs, restaure la base et les volumes, puis remet l'ancienne version (et le fichier de stack d'avant la mise à jour) par l'API Portainer.
 
+**Traefik** se met à jour avec la même commande, avec une version exacte : `up-update.sh -s traefik -v 3.8.3`. Les sites
+publiés sont coupés quelques secondes. Le script vérifie que ceux qui répondaient avant répondent après, et remet sinon
+l'ancienne version tout seul (Traefik n'a pas de base, rien n'est perdu). Il refuse un changement de version majeure
+(v2 → v3), qui demande d'adapter la configuration.
+
 En HA, lancer le script sur le **nœud principal** (celui qui porte la base). Journal : `/var/log/up-update.log`.
 
 **Configuration (une fois par serveur)** : le plus simple est `up-setup tools` (voir plus haut), qui crée la clé. À la main :

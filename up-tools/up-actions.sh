@@ -30,6 +30,8 @@
 #                  et dues avant l'échec) sont refusées (« halted ») : la file s'arrête, le support relance. Résultat :
 #                  done, done avec motif log_errors (erreurs dans les logs), failed motif precheck (rien n'a été
 #                  modifié), update_failed (mise à jour engagée, non aboutie) ou interrupted (serveur redémarré).
+#                  Traefik (1.6.0) : une stack dont toutes les images sont traefik est mise à jour depuis n'importe quel
+#                  manager ; en cas d'échec up-update remet l'ancienne version (failed, motif rolled_back).
 #
 # Configuration : /root/.up-update.conf (clé d'API Portainer, comme up-update.sh).
 # Journal : /var/log/up-actions.log. Registre des actions traitées : /var/lib/up-actions/done (90 jours).
@@ -40,7 +42,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="1.5.0"
+readonly VERSION="1.6.0"
 SELF="$(readlink -f "$0")"; readonly SELF
 readonly REPO_DIR="${UP_REPO_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
 readonly KEYS_DIR="${UP_ACTIONS_KEYS_DIR:-${REPO_DIR}/up-tools/actions-keys}"
@@ -345,6 +347,16 @@ agent_stack()
     [[ -n "$images" ]] && ! grep -qvE '/up-agent:[^/]+$' <<< "$images"
 }
 
+# Vrai si toutes les images de la stack $1 sont Traefik (1.6.0) : une instance par manager, sans base. La mise à jour
+# passe par n'importe quel manager ; up-update contrôle les sites publiés et remet l'ancienne version en cas d'échec.
+traefik_stack()
+{
+    local images
+    images="$(docker service ls --filter "label=com.docker.stack.namespace=$1" --format '{{.Image}}' 2>/dev/null)" \
+        || return 1
+    [[ -n "$images" ]] && ! grep -qvE '^([^[:space:]]*/)?traefik:[^/]+$' <<< "$images"
+}
+
 stack_exists()
 {
     [[ -n "$(docker service ls -q --filter "label=com.docker.stack.namespace=$1" 2>/dev/null)" ]]
@@ -395,7 +407,7 @@ do_update_stack()
     if ! agent_stack "$stack" && is_ha "$stack"; then
         write_result refused ha update_stack; return 0
     fi
-    if ! agent_stack "$stack" && multi_node && ! stack_on_this_node "$stack" "$(jq -r '.node // empty' "$payload")"; then
+    if ! agent_stack "$stack" && ! traefik_stack "$stack" && multi_node && ! stack_on_this_node "$stack" "$(jq -r '.node // empty' "$payload")"; then
         write_result refused other_node update_stack; return 0
     fi
     if [[ ! -x "$UP_UPDATE" && ! -f "$UP_UPDATE" ]]; then
@@ -425,6 +437,7 @@ run_update()
         0) state="done"; reason="" ;;
         3) state="done"; reason="log_errors" ;;
         1) state="failed"; reason="precheck" ;;  # refus de up-update avant toute modification
+        4) state="failed"; reason="rolled_back" ;;  # Traefik : ancienne version remise en service (1.6.0)
         *) state="failed"; reason="update_failed" ;;
     esac
     write_result "$state" "$reason" update_stack
