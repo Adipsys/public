@@ -27,6 +27,7 @@ services:
       - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
       - MYSQL_ROOT_HOST=%
       - NODE_ADDRESS=^10\.[02]
+      #- FAKE_HEALTHCHECK=8081
     deploy:
       replicas: 1
       placement:
