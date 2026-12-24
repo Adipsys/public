@@ -306,7 +306,7 @@ L'ISO installe ces tâches cron (dossiers dans `/backups/`) :
 | Heure | Script | Contenu |
 |---|---|---|
 | 00:00 | `docker-engine-backup.sh -s /var/lib/docker/swarm -t /backups/docker-engine/ -d 30` | État du Swarm |
-| 00:05 | `docker-volume-backup.sh -v portainer_data -t /backups/docker-volumes/ -d 30` | Données Portainer |
+| 00:05 | `docker-volume-backup.sh -v all -t /backups/docker-volumes/ -d 30` | Tous les volumes locaux (Portainer, données des produits), sauf bases, journaux et volumes anonymes |
 | 00:15 | `docker-db-backup.sh -c all -t /backups/docker-db/ -d 30` | Bases `hm-db`, `dnsp-db`, `studio-db` |
 
 `-d 30` purge les sauvegardes de plus de 30 jours.

@@ -474,7 +474,13 @@ else
     retry git clone "$PUBLIC_REPO" /usr/local/bin/public
 fi
 add_cron '0 0 * * * /usr/local/bin/public/up-tools/docker-engine-backup.sh -s "/var/lib/docker/swarm" -t "/backups/docker-engine/" -d 30'
-add_cron '5 0 * * * /usr/local/bin/public/up-tools/docker-volume-backup.sh -v "portainer_data" -t "/backups/docker-volumes/" -d 30'
+# Tous les volumes locaux (données des produits installés plus tard comprises), sauf bases et journaux.
+# Remplace la ligne posée avant le 2026-12-24, limitée à portainer_data.
+OLD_VOLUME_CRON='5 0 * * * /usr/local/bin/public/up-tools/docker-volume-backup.sh -v "portainer_data" -t "/backups/docker-volumes/" -d 30'
+if crontab -l 2>/dev/null | grep -qxF "$OLD_VOLUME_CRON"; then
+    (crontab -l | grep -vxF "$OLD_VOLUME_CRON" || true) | crontab -
+fi
+add_cron '5 0 * * * /usr/local/bin/public/up-tools/docker-volume-backup.sh -v "all" -t "/backups/docker-volumes/" -d 30'
 add_cron '15 0 * * * /usr/local/bin/public/up-tools/docker-db-backup.sh -c all -t "/backups/docker-db/" -d 30'
 ln -sf /usr/local/bin/public/up-tools/up-setup.sh /usr/local/sbin/up-setup
 ln -sf /usr/local/bin/public/up-tools/up-update.sh /usr/local/sbin/up-update
